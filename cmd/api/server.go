@@ -370,7 +370,7 @@ func (s *Server) handleStatus(c *gin.Context) {
 		jobKey = dbJob.JobName
 		params = parseParams(dbJob.Params)
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"jobName":    jobName,
 		"status":     k8sStatus,
 		"job":        job,
@@ -381,7 +381,13 @@ func (s *Server) handleStatus(c *gin.Context) {
 		"projectId":  projectId,
 		"jobKey":     jobKey,
 		"params":     params,
-	})
+	}
+	if dbErr == nil {
+		if rerun := rerunStatusInfo(dbJob.Spec); rerun != nil {
+			resp["rerun"] = rerun
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // jobStatusFromDB renders a status response entirely from a DB row, in the same
@@ -407,7 +413,7 @@ func (s *Server) jobStatusFromDB(dbJob *internal.PipelineJob) gin.H {
 	if url, err := s.repo.GetJobReportUrl(dbJob.Name); err == nil {
 		reportUrl = url
 	}
-	return gin.H{
+	resp := gin.H{
 		"jobName":    dbJob.Name,
 		"status":     status,
 		"job":        gin.H{"metadata": gin.H{"name": dbJob.Name}},
@@ -422,6 +428,26 @@ func (s *Server) jobStatusFromDB(dbJob *internal.PipelineJob) gin.H {
 		"jobKey": dbJob.JobName,
 		"params": parseParams(dbJob.Params),
 	}
+	if rerun := rerunStatusInfo(dbJob.Spec); rerun != nil {
+		resp["rerun"] = rerun
+	}
+	return resp
+}
+
+// rerunStatusInfo builds the status response's "rerun" block: the baseline
+// environment for the rerun editor, read from the persisted spec (the source of
+// truth for what a rerun would replay). Returns nil when the row has no
+// parseable spec, so the key is omitted for non-rerunnable rows.
+func rerunStatusInfo(specJSON string) gin.H {
+	spec, ok := parseSpec(specJSON)
+	if !ok {
+		return nil
+	}
+	env := spec.QueryParams
+	if env == nil {
+		env = map[string]string{}
+	}
+	return gin.H{"env": env}
 }
 
 // isFinalReport reports whether a status payload carries the job-level terminal
@@ -597,6 +623,25 @@ func (s *Server) handleRerun(c *gin.Context) {
 		return
 	}
 
+	// Optional per-rerun environment adjustments. With no body the original
+	// spec's query_params are replayed unchanged (legacy behaviour).
+	envReq, hasEnvBody, err := parseRerunEnvRequest(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if hasEnvBody {
+		effective, err := applyRerunEnv(spec.QueryParams, envReq)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		// The new row's spec/params carry the effective environment, while the
+		// original row stays untouched. Rerunning the new row inherits these
+		// values; rerunning the original always starts from the original base.
+		spec.QueryParams = effective
+	}
+
 	notify := parseNotify(dbJob.Notify)
 	jobManifest := s.launcherFromSpec(spec).CreateJob(s.config.Host)
 	createdName, skipped, err := s.launchJobWithConcurrency(dbJob.ProjectId, spec.JobName, spec.Parallel, jobManifest.Name, func(ctx context.Context) (string, error) {
@@ -617,6 +662,11 @@ func (s *Server) handleRerun(c *gin.Context) {
 	content := fmt.Sprintf("📂 项目: %s\n📋 任务: %s\n♻️ 重跑自: %s\n🔄 触发: %s\n🔗 查看: %s", spec.GitRepoUrl, createdName, jobName, spec.Trigger, statusUrl)
 	if spec.SourceUrl != "" {
 		content += fmt.Sprintf("\n📎 源码: %s", spec.SourceUrl)
+	}
+	if hasEnvBody {
+		if summary := rerunEnvSummary(envReq); summary != "" {
+			content += fmt.Sprintf("\n🔧 环境变量调整: %s", summary)
+		}
 	}
 	s.sendJobNotifications(notify, title, content)
 

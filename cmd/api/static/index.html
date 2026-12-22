@@ -205,6 +205,78 @@
         .modal-body { margin-bottom: 20px; font-size: 1.4rem; color: #606c76; line-height: 1.7; }
         .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
 
+        /* --- Rerun modal --- */
+        .modal.rerun-modal {
+            max-width: 640px; width: 92%; max-height: 86vh; padding: 24px 28px;
+            display: flex; flex-direction: column;
+        }
+        .rerun-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+        .rerun-header h4 { margin: 0; font-size: 1.8rem; }
+        .rerun-close { border: none; background: none; font-size: 2.4rem; line-height: 1; color: #999; cursor: pointer; padding: 0 4px; }
+        .rerun-close:hover { color: #222; }
+        .rerun-jobname {
+            font-family: "SF Mono", "Fira Code", Menlo, monospace; font-size: 1.2rem;
+            color: #9b4dca; word-break: break-all; margin: 0 0 4px;
+        }
+        .rerun-meta { font-size: 1.2rem; color: #606c76; margin: 0 0 8px; }
+        .rerun-note { font-size: 1.3rem; color: #606c76; line-height: 1.6; margin: 0 0 10px; }
+        .rerun-alert {
+            font-size: 1.3rem; line-height: 1.5; border-radius: 4px; padding: 8px 12px;
+            margin: 8px 0; border: 1px solid #fecaca; background: #fef2f2; color: #b91c1c;
+        }
+        .rerun-alert.skip { border-color: #fde68a; background: #fffbeb; color: #92400e; }
+        .rerun-scroll { overflow-y: auto; min-height: 0; padding-right: 2px; }
+        .rerun-section-title { font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 8px 0 2px; }
+        .rerun-hint { font-size: 1.2rem; color: #999; margin: 0 0 8px; }
+        .rerun-env-list { display: flex; flex-direction: column; }
+        .rerun-env-row {
+            display: grid; grid-template-columns: 150px minmax(0, 1fr) auto auto;
+            gap: 6px 8px; align-items: center; padding: 6px 0;
+            border-bottom: 1px solid #f0f0f0;
+        }
+        .rerun-env-row.removed .rerun-env-key,
+        .rerun-env-row.removed .rerun-env-value { text-decoration: line-through; color: #999; }
+        .rerun-env-key {
+            font-family: "SF Mono", "Fira Code", Menlo, monospace; font-size: 1.2rem;
+            color: #606c76; word-break: break-all;
+        }
+        .rerun-env-input {
+            margin: 0; padding: 6px 8px; font-size: 1.2rem; min-width: 0;
+            font-family: "SF Mono", "Fira Code", Menlo, monospace;
+        }
+        .rerun-badge {
+            font-size: 1rem; font-weight: 600; text-transform: uppercase;
+            letter-spacing: .3px; padding: 2px 6px; border-radius: 4px; white-space: nowrap;
+        }
+        .rerun-badge.inherited { color: #606c76; background: #f3f4f6; }
+        .rerun-badge.modified { color: #92400e; background: #fef3c7; }
+        .rerun-badge.added { color: #166534; background: #dcfce7; }
+        .rerun-badge.removed { color: #b91c1c; background: #fee2e2; }
+        .rerun-row-btn {
+            border: none; background: none; color: #999; cursor: pointer;
+            font-size: 1.5rem; line-height: 1; padding: 4px 6px;
+        }
+        .rerun-row-btn:hover { color: #dc2626; }
+        .rerun-env-error { grid-column: 1 / -1; font-size: 1.1rem; color: #dc2626; margin: 0; }
+        .rerun-empty { font-size: 1.2rem; color: #999; padding: 8px 0; margin: 0; }
+        .rerun-tools { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 10px 0 4px; }
+        .rerun-link-btn {
+            border: none; background: none; color: #9b4dca; font-size: 1.2rem;
+            font-weight: 600; cursor: pointer; padding: 4px 0;
+        }
+        .rerun-link-btn:hover { text-decoration: underline; }
+        .rerun-default-dep { font-size: 1.2rem; color: #606c76; margin: 4px 0 0; }
+        .rerun-default-dep code { font-family: "SF Mono", "Fira Code", Menlo, monospace; }
+        .rerun-footer {
+            display: flex; justify-content: space-between; align-items: center; gap: 12px;
+            margin-top: 14px; padding-top: 12px; border-top: 1px solid #eee; flex-wrap: wrap;
+        }
+        .rerun-summary { font-size: 1.2rem; color: #606c76; }
+        .rerun-submit { margin-top: 0; }
+        .rerun-modal .btn:disabled, .rerun-link-btn:disabled, .rerun-close:disabled, .rerun-row-btn:disabled {
+            opacity: .55; cursor: default; text-decoration: none;
+        }
+
         /* --- Manual trigger toolbar (project detail page) --- */
         /* A boxed panel pinned to the right of the page header. The four controls
            share one row — which keeps the panel about as tall as the title and
@@ -2019,7 +2091,7 @@
                 }
                 // Always use renderStatusLive since we now always have job and pods
                 renderStatusLive(data.job, data.pods, data.status, data.reportUrl, data.rerunnable,
-                    data.projectId, data.stuck, data.jobKey, data.params);
+                    data.projectId, data.stuck, data.jobKey, data.params, data.rerun);
             })
             .catch(function(err) {
                 app.innerHTML = '<p class="page-title">Error</p><p>' + escHtml(String(err)) + '</p>';
@@ -2097,11 +2169,24 @@
             });
     }
 
-    function renderStatusLive(job, podsData, dbStatus, reportUrl, rerunnable, projectId, stuck, jobKey, params) {
+    function renderStatusLive(job, podsData, dbStatus, reportUrl, rerunnable, projectId, stuck, jobKey, params, rerun) {
         var ann = job && job.metadata && job.metadata.annotations ? job.metadata.annotations : {};
         var st = job ? (job.status || {}) : {};
         var items = podsData && podsData.items ? podsData.items : [];
         var jobName = job && job.metadata ? job.metadata.name : '';
+
+        // Baseline environment for the rerun editor comes from the persisted
+        // spec (the server sends it as rerun.env), not params.env, so the UI
+        // always edits the exact base a rerun would replay.
+        var rerunEnv = {};
+        if (rerun && rerun.env && typeof rerun.env === 'object') {
+            var rerunEnvKeys = Object.keys(rerun.env);
+            for (var rei = 0; rei < rerunEnvKeys.length; rei++) {
+                var rev = rerun.env[rerunEnvKeys[rei]];
+                rerunEnv[rerunEnvKeys[rei]] = rev == null ? '' : String(rev);
+            }
+        }
+        rerunContext = { jobName: jobName, env: rerunEnv, params: params || null, jobKey: jobKey || '' };
 
         // Use database status if available, otherwise derive from K8s
         // Note: dbStatus uses lowercase keys (from JSON), K8s uses PascalCase
@@ -2165,7 +2250,7 @@
                     '<div class="pod-actions">' +
                         '<div class="pa-left">' +
                             (reportUrl ? '<a target="_blank" href="' + escAttr(reportUrl) + '" class="btn btn-outline" style="padding:6px 16px;font-size:1.3rem">Test Report</a>' : '') +
-                            (rerunnable ? '<button class="btn btn-outline" style="padding:6px 16px;font-size:1.3rem" onclick="rerunJob(\'' + escAttr(jobName) + '\')">Rerun</button>' : '') +
+                            (rerunnable ? '<button class="btn btn-outline" style="padding:6px 16px;font-size:1.3rem" onclick="openRerunModal()">Rerun</button>' : '') +
                         '</div>' +
                         '<div class="pa-kill">' +
                             (killable ? '<button class="btn btn-outline" style="padding:6px 16px;font-size:1.3rem;color:#dc2626;border-color:#f0b4b4" onclick="killJob(\'' + escAttr(jobName) + '\')">Kill</button>' : '') +
@@ -2180,18 +2265,484 @@
         loadDefaultDependency();
     }
 
-    function rerunJob(jobName) {
-        if (!confirm('Rerun this job with the same commit and parameters?')) return;
-        fetch('/api/jobs/' + encodeURIComponent(jobName) + '/rerun', { method: 'POST' })
+    // --- Rerun modal ---
+    // The rerun button opens this dialog so the user can review the run's
+    // environment and optionally override/add/remove variables for the new run.
+    // The original job row is never modified; the new run snapshots the
+    // effective environment so a later rerun of it inherits the same values.
+    var rerunContext = null;
+    var rerunModalState = null;
+
+    var RERUN_ENV_MAX_COUNT = 100;
+    var RERUN_ENV_MAX_KEY_LEN = 253;
+    var RERUN_ENV_MAX_VALUE_LEN = 8192;
+    var RERUN_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+    function rerunReservedEnvNames() {
+        var names = [
+            'CODEBASE_TOKEN', 'CODEBASE_URL', 'PROJECT_ID', 'PROJECT_NAME',
+            'COMMIT_SHA', 'REPORT_SHA', 'TRIGGER', 'CODE_REF', 'JOB_NAME',
+            'FULL_JOB_NAME', 'GIT_REPO_URL', 'GIT_PRIVATE_KEY', 'PIPELINE_URL',
+            'NEUTRON_API_URL', 'POD_NAME', 'POD_NAMESPACE', 'SKIP_TRIGGER_CHECK',
+            'SKIP_PLATFORM_REPORT', 'RUNNER_PLATFORM', 'SKIP_TLS_VERIFY', 'TARGET_BRANCH'
+        ];
+        var out = {};
+        for (var i = 0; i < names.length; i++) out[names[i]] = true;
+        return out;
+    }
+
+    function rerunModalCancel() {
+        if (!rerunModalState || rerunModalState.submitting) return;
+        closeRerunModal();
+    }
+
+    function closeRerunModal() {
+        var existing = document.getElementById('rerunModal');
+        if (existing) existing.remove();
+        if (rerunModalState && rerunModalState.onKey) {
+            document.removeEventListener('keydown', rerunModalState.onKey);
+        }
+        rerunModalState = null;
+    }
+
+    function findUpElement(el, root, test) {
+        while (el && el !== root) {
+            if (el.nodeType === 1 && test(el)) return el;
+            el = el.parentNode;
+        }
+        return null;
+    }
+
+    function openRerunModal() {
+        if (!rerunContext) return;
+        closeRerunModal();
+        var ctx = rerunContext;
+        var rows = Object.keys(ctx.env).sort().map(function(key) {
+            return { kind: 'inherited', key: key, baseValue: ctx.env[key], value: ctx.env[key], removed: false, error: '' };
+        });
+        var state = {
+            jobName: ctx.jobName,
+            rows: rows,
+            submitting: false,
+            alertText: '',
+            alertKind: 'error',
+            onKey: null
+        };
+        rerunModalState = state;
+
+        var overlay = document.createElement('div');
+        overlay.className = 'modal-overlay';
+        overlay.id = 'rerunModal';
+
+        var metaParts = [];
+        if (ctx.jobKey) metaParts.push('Job: <b>' + escHtml(ctx.jobKey) + '</b>');
+        if (ctx.params) {
+            if (ctx.params.ref) metaParts.push('Ref: <b>' + escHtml(ctx.params.ref) + '</b>');
+            if (ctx.params.commit_sha) metaParts.push('Commit: <b>' + escHtml(ctx.params.commit_sha) + '</b>');
+            if (ctx.params.trigger) metaParts.push('Trigger: <b>' + escHtml(ctx.params.trigger) + '</b>');
+        }
+
+        var modal = document.createElement('div');
+        modal.className = 'modal rerun-modal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'rerunModalTitle');
+        modal.innerHTML =
+            '<div class="rerun-header">' +
+                '<h4 id="rerunModalTitle">Rerun job</h4>' +
+                '<button type="button" class="rerun-close" id="rerunCloseBtn" aria-label="Close">&times;</button>' +
+            '</div>' +
+            '<p class="rerun-jobname">' + escHtml(ctx.jobName) + '</p>' +
+            (metaParts.length ? '<p class="rerun-meta">' + metaParts.join(' &middot; ') + '</p>' : '') +
+            '<p class="rerun-note">A new run will be created; the original run and its history are kept. ' +
+                'Commit, ref, steps, image and resources stay unchanged.</p>' +
+            '<div class="rerun-alert" id="rerunAlert" style="display:none"></div>' +
+            '<div class="rerun-scroll">' +
+                '<p class="rerun-section-title">Environment variables</p>' +
+                '<p class="rerun-hint">Values are shown in plain text on the status page and in the Pod environment.</p>' +
+                '<div class="rerun-env-list" id="rerunEnvRows"></div>' +
+                '<div class="rerun-tools">' +
+                    '<button type="button" class="rerun-link-btn" id="rerunAddBtn">＋ Add variable</button>' +
+                    '<button type="button" class="rerun-link-btn" id="rerunResetBtn">Reset to original</button>' +
+                '</div>' +
+                '<p class="rerun-default-dep" id="rerunDefaultDep" style="display:none"></p>' +
+            '</div>' +
+            '<div class="rerun-footer">' +
+                '<span class="rerun-summary" id="rerunSummary"></span>' +
+                '<div class="modal-actions" style="margin-top:0">' +
+                    '<button type="button" class="btn btn-outline" id="rerunCancelBtn">Cancel</button>' +
+                    '<button type="button" class="btn btn-primary rerun-submit" id="rerunSubmitBtn">Rerun</button>' +
+                '</div>' +
+            '</div>';
+
+        overlay.appendChild(modal);
+        overlay.onclick = function(e) {
+            if (e.target === overlay) rerunModalCancel();
+        };
+        document.body.appendChild(overlay);
+
+        var rowsEl = document.getElementById('rerunEnvRows');
+
+        function renderRows(focusIdx, focusField) {
+            if (!state.rows.length) {
+                rowsEl.innerHTML = '<p class="rerun-empty">No environment variables. Click &ldquo;Add variable&rdquo; to add one.</p>';
+            } else {
+                var html = '';
+                for (var i = 0; i < state.rows.length; i++) {
+                    var r = state.rows[i];
+                    if (r.kind === 'inherited') {
+                        var label = r.removed ? 'removed' : (r.value !== r.baseValue ? 'modified' : 'inherited');
+                        var cls = 'rerun-env-row' + (r.removed ? ' removed' : '');
+                        html +=
+                            '<div class="' + cls + '" data-idx="' + i + '">' +
+                                '<span class="rerun-env-key" title="' + escAttr(r.key) + '">' + escHtml(r.key) + '</span>' +
+                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false"' + (r.removed ? ' disabled' : '') + '>' +
+                                '<span class="rerun-badge ' + label + '">' + label + '</span>' +
+                                '<button type="button" class="rerun-row-btn" data-action="toggle-remove" title="' + (r.removed ? 'Undo remove' : 'Remove variable') + '">' + (r.removed ? 'Undo' : '&times;') + '</button>' +
+                                '<div class="rerun-env-error" style="display:' + (r.error ? 'block' : 'none') + '">' + escHtml(r.error) + '</div>' +
+                            '</div>';
+                    } else {
+                        html +=
+                            '<div class="rerun-env-row added" data-idx="' + i + '">' +
+                                '<input type="text" class="rerun-env-input rerun-env-key-input" data-field="key" value="' + escAttr(r.key) + '" placeholder="KEY" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">' +
+                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false">' +
+                                '<span class="rerun-badge added">added</span>' +
+                                '<button type="button" class="rerun-row-btn" data-action="remove-added" title="Remove variable">&times;</button>' +
+                                '<div class="rerun-env-error" style="display:' + (r.error ? 'block' : 'none') + '">' + escHtml(r.error) + '</div>' +
+                            '</div>';
+                    }
+                }
+                rowsEl.innerHTML = html;
+            }
+            refreshSummary();
+            if (focusIdx !== undefined && focusIdx !== null) {
+                var focusEl = rowsEl.querySelector('.rerun-env-row[data-idx="' + focusIdx + '"] input[data-field="' + (focusField || 'value') + '"]');
+                if (focusEl) focusEl.focus();
+            }
+        }
+
+        function updateInheritedRow(idx) {
+            var r = state.rows[idx];
+            if (!r || r.kind !== 'inherited') return;
+            var rowEl = rowsEl.querySelector('.rerun-env-row[data-idx="' + idx + '"]');
+            if (!rowEl) return;
+            var label = r.removed ? 'removed' : (r.value !== r.baseValue ? 'modified' : 'inherited');
+            rowEl.classList.toggle('removed', r.removed);
+            var badgeEl = rowEl.querySelector('.rerun-badge');
+            if (badgeEl) {
+                badgeEl.className = 'rerun-badge ' + label;
+                badgeEl.textContent = label;
+            }
+            refreshSummary();
+        }
+
+        function rerunDiffCounts() {
+            var added = 0, modified = 0, removed = 0;
+            var inheritedKeys = {};
+            for (var i = 0; i < state.rows.length; i++) {
+                var r = state.rows[i];
+                if (r.kind === 'inherited') {
+                    inheritedKeys[r.key] = true;
+                    if (r.removed) removed++;
+                    else if (r.value !== r.baseValue) modified++;
+                }
+            }
+            for (var j = 0; j < state.rows.length; j++) {
+                var a = state.rows[j];
+                if (a.kind !== 'added') continue;
+                var key = a.key.trim();
+                if (key === '' && a.value === '') continue;
+                if (key !== '' && inheritedKeys[key]) modified++;
+                else added++;
+            }
+            return { added: added, modified: modified, removed: removed };
+        }
+
+        function refreshSummary() {
+            var counts = rerunDiffCounts();
+            var parts = [];
+            if (counts.added) parts.push(counts.added + ' added');
+            if (counts.modified) parts.push(counts.modified + ' modified');
+            if (counts.removed) parts.push(counts.removed + ' removed');
+            var summaryEl = document.getElementById('rerunSummary');
+            if (summaryEl) summaryEl.textContent = parts.length ? 'Changes: ' + parts.join(' · ') : 'No changes';
+            var submitBtn = document.getElementById('rerunSubmitBtn');
+            if (submitBtn && !state.submitting) {
+                submitBtn.textContent = parts.length ? 'Rerun with changes' : 'Rerun';
+            }
+        }
+
+        function clearAlert() {
+            if (!state || state.submitting) return;
+            state.alertText = '';
+            state.alertKind = 'error';
+            var el = document.getElementById('rerunAlert');
+            if (el) el.style.display = 'none';
+        }
+
+        function showAlert(text, kind) {
+            state.alertText = text;
+            state.alertKind = kind || 'error';
+            var el = document.getElementById('rerunAlert');
+            if (!el) return;
+            el.textContent = text;
+            el.className = 'rerun-alert' + (kind === 'skip' ? ' skip' : '');
+            el.style.display = 'block';
+        }
+
+        function setSubmitting(on) {
+            state.submitting = on;
+            var controls = modal.querySelectorAll('input, button');
+            for (var i = 0; i < controls.length; i++) controls[i].disabled = on;
+            if (on) {
+                var submitBtn = document.getElementById('rerunSubmitBtn');
+                if (submitBtn) submitBtn.textContent = 'Rerunning…';
+            } else {
+                renderRows();
+                var ids = ['rerunCloseBtn', 'rerunAddBtn', 'rerunResetBtn', 'rerunCancelBtn', 'rerunSubmitBtn'];
+                for (var j = 0; j < ids.length; j++) {
+                    var el = document.getElementById(ids[j]);
+                    if (el) el.disabled = false;
+                }
+                refreshSummary();
+            }
+        }
+
+        function collectChanges() {
+            var overrides = {};
+            var remove = [];
+            var errors = 0;
+            var reserved = rerunReservedEnvNames();
+            var inheritedKeys = {};
+            var addedSeen = {};
+            var activeCount = 0;
+
+            for (var i = 0; i < state.rows.length; i++) {
+                if (state.rows[i].kind === 'inherited') {
+                    inheritedKeys[state.rows[i].key] = true;
+                    state.rows[i].error = '';
+                }
+            }
+
+            for (var index = 0; index < state.rows.length; index++) {
+                var r = state.rows[index];
+                r.error = '';
+                if (r.kind === 'inherited') {
+                    if (r.removed) {
+                        remove.push(r.key);
+                        continue;
+                    }
+                    activeCount++;
+                    if (r.value !== r.baseValue) {
+                        if (reserved[r.key]) {
+                            r.error = 'Reserved variable name: ' + r.key;
+                            errors++;
+                            continue;
+                        }
+                        if (!RERUN_ENV_NAME_RE.test(r.key)) {
+                            r.error = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
+                            errors++;
+                            continue;
+                        }
+                        if (r.value.length > RERUN_ENV_MAX_VALUE_LEN) {
+                            r.error = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' characters)';
+                            errors++;
+                            continue;
+                        }
+                        overrides[r.key] = r.value;
+                    }
+                    continue;
+                }
+
+                var key = r.key.trim();
+                if (key === '' && r.value === '') continue; // ignore an empty added row
+                if (key === '') {
+                    r.error = 'Key is required';
+                    errors++;
+                    continue;
+                }
+                if (key.length > RERUN_ENV_MAX_KEY_LEN) {
+                    r.error = 'Key is too long (max ' + RERUN_ENV_MAX_KEY_LEN + ' characters)';
+                    errors++;
+                    continue;
+                }
+                if (!RERUN_ENV_NAME_RE.test(key)) {
+                    r.error = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
+                    errors++;
+                    continue;
+                }
+                if (reserved[key]) {
+                    r.error = 'Reserved variable name: ' + key;
+                    errors++;
+                    continue;
+                }
+                if (Object.prototype.hasOwnProperty.call(inheritedKeys, key)) {
+                    r.error = 'Duplicate variable name (edit the inherited entry instead)';
+                    errors++;
+                    continue;
+                }
+                if (Object.prototype.hasOwnProperty.call(addedSeen, key)) {
+                    r.error = 'Duplicate variable name';
+                    errors++;
+                    continue;
+                }
+                if (r.value.length > RERUN_ENV_MAX_VALUE_LEN) {
+                    r.error = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' characters)';
+                    errors++;
+                    continue;
+                }
+                addedSeen[key] = true;
+                activeCount++;
+                r.key = key;
+                overrides[key] = r.value;
+            }
+
+            var globalError = '';
+            if (!errors && Object.keys(overrides).length > 0 && activeCount > RERUN_ENV_MAX_COUNT) {
+                globalError = 'Too many environment variables (max ' + RERUN_ENV_MAX_COUNT + ')';
+            }
+            return { overrides: overrides, remove: remove, errors: errors, globalError: globalError };
+        }
+
+        function submitRerun() {
+            if (state.submitting) return;
+            var result = collectChanges();
+            if (result.errors || result.globalError) {
+                renderRows();
+                showAlert(result.globalError || 'Please fix the highlighted fields.', 'error');
+                // Focus the first row that has an error.
+                for (var i = 0; i < state.rows.length; i++) {
+                    if (!state.rows[i].error) continue;
+                    var first = rowsEl.querySelector('.rerun-env-row[data-idx="' + i + '"] input:not(:disabled)');
+                    if (first) first.focus();
+                    break;
+                }
+                return;
+            }
+            var hasOverrides = Object.keys(result.overrides).length > 0;
+            var hasChanges = hasOverrides || result.remove.length > 0;
+            var opts = { method: 'POST' };
+            if (hasChanges) {
+                opts.headers = { 'Content-Type': 'application/json' };
+                opts.body = JSON.stringify({ env_overrides: result.overrides, env_remove: result.remove });
+            }
+            clearAlert();
+            setSubmitting(true);
+
+            function fail(msg) {
+                setSubmitting(false);
+                showAlert(msg || 'Rerun failed', 'error');
+            }
+
+            fetch('/api/jobs/' + encodeURIComponent(state.jobName) + '/rerun', opts)
+                .then(function(r) {
+                    return r.json().then(function(data) {
+                        return { status: r.status, data: data || {} };
+                    });
+                })
+                .then(function(res) {
+                    if (res.status >= 400 || res.data.error) {
+                        fail(res.data.error || ('HTTP ' + res.status));
+                        return;
+                    }
+                    if (res.data.skipped) {
+                        setSubmitting(false);
+                        showAlert('Rerun skipped: another run of this job is still running. Wait for it to finish or Kill it, then try again.', 'skip');
+                        return;
+                    }
+                    setSubmitting(false);
+                    closeRerunModal();
+                    location.hash = '#/status/' + res.data.job_name;
+                })
+                .catch(function(err) {
+                    fail('Rerun failed: ' + err);
+                });
+        }
+
+        // --- Events ---
+        rowsEl.addEventListener('input', function(e) {
+            var target = e.target;
+            if (!target || !target.classList || !target.classList.contains('rerun-env-input')) return;
+            var rowEl = findUpElement(target, rowsEl, function(el) { return el.classList.contains('rerun-env-row'); });
+            if (!rowEl) return;
+            var idx = parseInt(rowEl.getAttribute('data-idx'), 10);
+            var r = state.rows[idx];
+            if (!r) return;
+            var field = target.getAttribute('data-field');
+            if (field === 'key' && r.kind === 'added') r.key = target.value;
+            if (field === 'value') r.value = target.value;
+            if (r.error) {
+                r.error = '';
+                var errEl = rowEl.querySelector('.rerun-env-error');
+                if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
+            }
+            clearAlert();
+            if (field === 'value' && r.kind === 'inherited') updateInheritedRow(idx);
+            else refreshSummary();
+        });
+
+        rowsEl.addEventListener('click', function(e) {
+            var btn = findUpElement(e.target, rowsEl, function(el) { return el.getAttribute && el.getAttribute('data-action'); });
+            if (!btn) return;
+            var rowEl = findUpElement(btn, rowsEl, function(el) { return el.classList.contains('rerun-env-row'); });
+            if (!rowEl) return;
+            var idx = parseInt(rowEl.getAttribute('data-idx'), 10);
+            var action = btn.getAttribute('data-action');
+            if (action === 'toggle-remove') {
+                state.rows[idx].removed = !state.rows[idx].removed;
+                state.rows[idx].error = '';
+                clearAlert();
+                renderRows();
+            } else if (action === 'remove-added') {
+                state.rows.splice(idx, 1);
+                clearAlert();
+                renderRows();
+            }
+        });
+
+        document.getElementById('rerunAddBtn').onclick = function() {
+            clearAlert();
+            state.rows.push({ kind: 'added', key: '', value: '', error: '' });
+            renderRows(state.rows.length - 1, 'key');
+        };
+        document.getElementById('rerunResetBtn').onclick = function() {
+            clearAlert();
+            state.rows = Object.keys(ctx.env).sort().map(function(key) {
+                return { kind: 'inherited', key: key, baseValue: ctx.env[key], value: ctx.env[key], removed: false, error: '' };
+            });
+            renderRows();
+        };
+        document.getElementById('rerunCloseBtn').onclick = rerunModalCancel;
+        document.getElementById('rerunCancelBtn').onclick = rerunModalCancel;
+        document.getElementById('rerunSubmitBtn').onclick = submitRerun;
+
+        state.onKey = function(e) {
+            if (e.key === 'Escape' && rerunModalState === state && !state.submitting) {
+                e.preventDefault();
+                closeRerunModal();
+            }
+        };
+        document.addEventListener('keydown', state.onKey);
+
+        renderRows();
+        var firstInput = rowsEl.querySelector('input:not(:disabled)');
+        if (firstInput) firstInput.focus();
+        else document.getElementById('rerunAddBtn').focus();
+
+        // Optional hint: current default dependency branch, since DEP_BRANCH
+        // is the env var most often adjusted when rerunning.
+        fetchWithTimeout('/api/dependency/default')
             .then(function(r) { return r.json(); })
             .then(function(data) {
-                if (data.error) { alert(data.error); return; }
-                if (data.skipped) { alert('Rerun skipped: another run of this job is still running.'); return; }
-                location.hash = '#/status/' + data.job_name;
+                if (rerunModalState !== state) return;
+                var el = document.getElementById('rerunDefaultDep');
+                if (!el || !data || !data.branch) return;
+                el.innerHTML = 'Default Dependency: <b>' + escHtml(data.branch) + '</b> · set <code>DEP_BRANCH</code> to override';
+                el.style.display = 'block';
             })
-            .catch(function(err) { alert('Rerun failed: ' + err); });
+            .catch(function() { /* optional service; stay hidden */ });
     }
-    window.rerunJob = rerunJob;
+    window.openRerunModal = openRerunModal;
 
     // Force-terminates a run that is stuck: the server deletes the Kubernetes
     // Job (cascading to its Pods) and records the run as failed, so it stops
