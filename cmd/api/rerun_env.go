@@ -250,9 +250,6 @@ func validateRerunSpecSize(spec model.JobSpec) error {
 // prepareRerunSpec builds the spec the new run will snapshot. It applies the
 // optional environment adjustments and enforces the rerun invariants:
 //   - publish jobs may only be rerun as-is, never with changed inputs;
-//   - a rerun with an actual env change skips platform status reporting so it
-//     cannot overwrite the original commit's check contexts (persisted on the
-//     new spec, so later reruns of it keep the same isolation);
 //   - the serialized spec and params fit the DB columns.
 func prepareRerunSpec(base model.JobSpec, req rerunEnvRequest, hasEnvBody bool) (model.JobSpec, rerunEnvDiff, error) {
 	next := base
@@ -263,11 +260,8 @@ func prepareRerunSpec(base model.JobSpec, req rerunEnvRequest, hasEnvBody bool) 
 			return base, diff, err
 		}
 		diff = diffRerunEnv(base.QueryParams, effective)
-		if diff.HasChanges() {
-			if isPublishJobName(base.JobName) {
-				return base, diff, fmt.Errorf("environment variables of publish job %q cannot be changed on rerun; rerun it as-is instead", base.JobName)
-			}
-			next.SkipPlatformReport = true
+		if diff.HasChanges() && isPublishJobName(base.JobName) {
+			return base, diff, fmt.Errorf("environment variables of publish job %q cannot be changed on rerun; rerun it as-is instead", base.JobName)
 		}
 		next.QueryParams = effective
 	}

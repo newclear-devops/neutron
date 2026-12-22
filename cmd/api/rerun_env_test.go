@@ -320,9 +320,6 @@ func TestEffectiveRerunEnvReachesLauncher(t *testing.T) {
 	if !diff.HasChanges() {
 		t.Error("diff.HasChanges() = false, want true")
 	}
-	if !nextSpec.SkipPlatformReport {
-		t.Error("SkipPlatformReport = false, want true for an env-changed rerun")
-	}
 	if spec.QueryParams["DEPLOY_ENV"] != "prod" {
 		t.Error("base spec was mutated")
 	}
@@ -332,7 +329,7 @@ func TestEffectiveRerunEnvReachesLauncher(t *testing.T) {
 	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
 		env[e.Name] = e.Value
 	}
-	for k, want := range map[string]string{"DEPLOY_ENV": "staging", "NEW_FLAG": "1", "KEEP": "yes", "SKIP_PLATFORM_REPORT": "true"} {
+	for k, want := range map[string]string{"DEPLOY_ENV": "staging", "NEW_FLAG": "1", "KEEP": "yes"} {
 		if env[k] != want {
 			t.Errorf("env[%s] = %q, want %q", k, env[k], want)
 		}
@@ -340,23 +337,27 @@ func TestEffectiveRerunEnvReachesLauncher(t *testing.T) {
 	if _, exists := env["OLD_FLAG"]; exists {
 		t.Errorf("env still contains removed OLD_FLAG: %q", env["OLD_FLAG"])
 	}
+	// An env-changed rerun still reports platform commit status, refreshing
+	// the original commit's check results like a normal rerun.
+	if env["SKIP_PLATFORM_REPORT"] != "" {
+		t.Errorf("SKIP_PLATFORM_REPORT = %q, want unset for an env-changed rerun", env["SKIP_PLATFORM_REPORT"])
+	}
 
-	// A rerun of the env-changed run (no body) keeps the isolated reporting
-	// flag persisted in its spec.
+	// A chained rerun keeps the effective environment and platform reporting.
 	chained, _, err := prepareRerunSpec(nextSpec, rerunEnvRequest{}, false)
 	if err != nil {
 		t.Fatalf("prepareRerunSpec chained: %v", err)
-	}
-	if !chained.SkipPlatformReport {
-		t.Error("chained rerun lost SkipPlatformReport")
 	}
 	chainedJob := srv.launcherFromSpec(chained).CreateJob(srv.config.Host)
 	chainedEnv := map[string]string{}
 	for _, e := range chainedJob.Spec.Template.Spec.Containers[0].Env {
 		chainedEnv[e.Name] = e.Value
 	}
-	if chainedEnv["SKIP_PLATFORM_REPORT"] != "true" {
-		t.Errorf("chained rerun env SKIP_PLATFORM_REPORT = %q, want true", chainedEnv["SKIP_PLATFORM_REPORT"])
+	if chainedEnv["DEPLOY_ENV"] != "staging" || chainedEnv["NEW_FLAG"] != "1" {
+		t.Errorf("chained rerun lost effective env: DEPLOY_ENV=%q NEW_FLAG=%q", chainedEnv["DEPLOY_ENV"], chainedEnv["NEW_FLAG"])
+	}
+	if chainedEnv["SKIP_PLATFORM_REPORT"] != "" {
+		t.Errorf("chained rerun SKIP_PLATFORM_REPORT = %q, want unset", chainedEnv["SKIP_PLATFORM_REPORT"])
 	}
 }
 
@@ -373,7 +374,7 @@ func TestPrepareRerunSpec(t *testing.T) {
 	}
 
 	t.Run("same value override is not a change", func(t *testing.T) {
-		next, diff, err := prepareRerunSpec(base, rerunEnvRequest{
+		_, diff, err := prepareRerunSpec(base, rerunEnvRequest{
 			EnvOverrides: map[string]string{"DEPLOY_ENV": "prod"},
 			EnvRemove:    []string{"NOT_PRESENT"},
 		}, true)
@@ -382,21 +383,6 @@ func TestPrepareRerunSpec(t *testing.T) {
 		}
 		if diff.HasChanges() {
 			t.Errorf("diff = %+v, want no changes", diff)
-		}
-		if next.SkipPlatformReport {
-			t.Error("SkipPlatformReport = true, want false when env is unchanged")
-		}
-	})
-
-	t.Run("unchanged spec retains existing report flag", func(t *testing.T) {
-		isolated := base
-		isolated.SkipPlatformReport = true
-		next, _, err := prepareRerunSpec(isolated, rerunEnvRequest{}, false)
-		if err != nil {
-			t.Fatalf("prepareRerunSpec: %v", err)
-		}
-		if !next.SkipPlatformReport {
-			t.Error("SkipPlatformReport = false, want true preserved")
 		}
 	})
 
@@ -461,16 +447,15 @@ func TestReservedEnvNamesCoverLauncherInjection(t *testing.T) {
 	srv := &Server{config: cfg, clientSet: fake.NewSimpleClientset()}
 
 	spec := model.JobSpec{
-		Platform:           "GitLab",
-		JobName:            "build",
-		Image:              "img:1",
-		ProjectId:          "1",
-		CommitSha:          "abc",
-		ReportSha:          "abc",
-		Trigger:            "MR",
-		GitRepoUrl:         "git@gitlab.example.com:g/p.git",
-		TargetBranch:       "main",
-		SkipPlatformReport: true,
+		Platform:     "GitLab",
+		JobName:      "build",
+		Image:        "img:1",
+		ProjectId:    "1",
+		CommitSha:    "abc",
+		ReportSha:    "abc",
+		Trigger:      "MR",
+		GitRepoUrl:   "git@gitlab.example.com:g/p.git",
+		TargetBranch: "main",
 	}
 	job := srv.launcherFromSpec(spec).CreateJob(cfg.Host)
 	assertReserved(t, "main container", job.Spec.Template.Spec.Containers[0].Env)

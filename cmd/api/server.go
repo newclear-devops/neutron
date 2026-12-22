@@ -877,19 +877,18 @@ func (s *Server) launcherFromSpec(spec model.JobSpec) *launcher.Launcher {
 	}
 
 	runnerConfig := model.RunnerConfig{
-		CodebaseToken:      baseCfg.Token,
-		CodebaseUrl:        baseCfg.Url,
-		ProjectId:          spec.ProjectId,
-		CommitSha:          spec.CommitSha,
-		ReportSha:          spec.ReportSha,
-		JobName:            spec.JobName,
-		Trigger:            spec.Trigger,
-		GitRepoUrl:         spec.GitRepoUrl,
-		GitPrivateKey:      "/etc/ssh/id_rsa",
-		TargetBranch:       spec.TargetBranch,
-		CodeRef:            spec.CodeRef,
-		SourceUrl:          spec.SourceUrl,
-		SkipPlatformReport: spec.SkipPlatformReport,
+		CodebaseToken: baseCfg.Token,
+		CodebaseUrl:   baseCfg.Url,
+		ProjectId:     spec.ProjectId,
+		CommitSha:     spec.CommitSha,
+		ReportSha:     spec.ReportSha,
+		JobName:       spec.JobName,
+		Trigger:       spec.Trigger,
+		GitRepoUrl:    spec.GitRepoUrl,
+		GitPrivateKey: "/etc/ssh/id_rsa",
+		TargetBranch:  spec.TargetBranch,
+		CodeRef:       spec.CodeRef,
+		SourceUrl:     spec.SourceUrl,
 	}
 
 	var extraEnv []v1.EnvVar
