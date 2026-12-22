@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"neutron/internal/model"
@@ -22,6 +23,12 @@ func TestParseRerunEnvRequest(t *testing.T) {
 		{name: "valid", body: `{"env_overrides":{"DEPLOY_ENV":"staging"},"env_remove":["OLD"]}`, wantBody: true},
 		{name: "empty object", body: `{}`, wantBody: true},
 		{name: "invalid json", body: `{`, wantBody: false, wantErr: true},
+		{name: "unknown field env", body: `{"env":{"DEPLOY_ENV":"staging"}}`, wantBody: false, wantErr: true},
+		{name: "unknown field typo", body: `{"env_override":{"DEPLOY_ENV":"staging"}}`, wantBody: false, wantErr: true},
+		{name: "trailing data", body: `{} {}`, wantBody: false, wantErr: true},
+		{name: "trailing garbage", body: `{} extra`, wantBody: false, wantErr: true},
+		{name: "top-level null", body: `null`, wantBody: false, wantErr: true},
+		{name: "top-level array", body: `[]`, wantBody: false, wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,21 +179,77 @@ func TestApplyRerunEnv(t *testing.T) {
 			t.Fatalf("unexpected error after removal: %v", err)
 		}
 	})
+
+	t.Run("legacy invalid names in base can be removed and replaced", func(t *testing.T) {
+		base := map[string]string{
+			"build-mode": "full",
+			"utm.source": "ci",
+			"KEEP":       "1",
+		}
+		got, err := applyRerunEnv(base, rerunEnvRequest{
+			EnvOverrides: map[string]string{"BUILD_MODE": "subset"},
+			EnvRemove:    []string{"build-mode", "utm.source"},
+		})
+		if err != nil {
+			t.Fatalf("applyRerunEnv error: %v", err)
+		}
+		want := map[string]string{"BUILD_MODE": "subset", "KEEP": "1"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("effective = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("invalid name not in base cannot be removed", func(t *testing.T) {
+		if _, err := applyRerunEnv(map[string]string{"KEEP": "1"}, rerunEnvRequest{EnvRemove: []string{"bad-name"}}); err == nil {
+			t.Fatal("expected invalid env name error")
+		}
+	})
 }
 
 func TestRerunEnvSummary(t *testing.T) {
-	got := rerunEnvSummary(rerunEnvRequest{
-		EnvOverrides: map[string]string{"ZED": "secret", "ALPHA": "also-secret"},
-		EnvRemove:    []string{"OLD_B", "OLD_A", "OLD_A", "ZED"},
-	})
+	base := map[string]string{
+		"ZED":   "old",
+		"SAME":  "unchanged",
+		"OLD_A": "1",
+		"OLD_B": "2",
+	}
+	effective := map[string]string{
+		"ZED":   "secret",
+		"ALPHA": "also-secret",
+		"SAME":  "unchanged",
+	}
+	diff := diffRerunEnv(base, effective)
+	got := rerunEnvSummary(diff)
 	if got != "ALPHA, ZED, OLD_A(移除), OLD_B(移除)" {
 		t.Errorf("summary = %q", got)
 	}
 	if strings.Contains(got, "secret") {
 		t.Errorf("summary leaked values: %q", got)
 	}
-	if empty := rerunEnvSummary(rerunEnvRequest{}); empty != "" {
+	if !diff.HasChanges() {
+		t.Error("diff.HasChanges() = false, want true")
+	}
+
+	// Same-value overrides and removals of non-existent keys are not changes.
+	noChange := diffRerunEnv(base, map[string]string{"ZED": "old", "SAME": "unchanged", "OLD_A": "1", "OLD_B": "2"})
+	if noChange.HasChanges() || rerunEnvSummary(noChange) != "" {
+		t.Errorf("no-change diff = %+v, summary = %q", noChange, rerunEnvSummary(noChange))
+	}
+	if empty := rerunEnvSummary(rerunEnvDiff{}); empty != "" {
 		t.Errorf("empty summary = %q", empty)
+	}
+}
+
+func TestRerunEnvDiff(t *testing.T) {
+	diff := diffRerunEnv(
+		map[string]string{"A": "1", "B": "2", "REMOVED": "x"},
+		map[string]string{"A": "changed", "B": "2", "ADDED": "y"},
+	)
+	if !reflect.DeepEqual(diff.Changed, []string{"A", "ADDED"}) {
+		t.Errorf("Changed = %v, want [A ADDED]", diff.Changed)
+	}
+	if !reflect.DeepEqual(diff.Removed, []string{"REMOVED"}) {
+		t.Errorf("Removed = %v, want [REMOVED]", diff.Removed)
 	}
 }
 
@@ -207,12 +270,22 @@ func TestRerunStatusInfo(t *testing.T) {
 	if !ok || env["DEPLOY_ENV"] != "prod" {
 		t.Errorf("info = %v, want env with DEPLOY_ENV=prod", info)
 	}
+	reserved, ok := info["reserved"].([]string)
+	if !ok || len(reserved) != len(reservedEnvNames) {
+		t.Errorf("reserved = %v, want all %d reserved names", info["reserved"], len(reservedEnvNames))
+	}
+	if len(reserved) > 1 && reserved[0] > reserved[1] {
+		t.Errorf("reserved names are not sorted: %v", reserved)
+	}
 	emptyInfo := rerunStatusInfo(marshalSpec(model.JobSpec{JobName: "build"}))
 	if emptyInfo == nil {
 		t.Fatal("valid spec without env returned nil")
 	}
 	if env, ok := emptyInfo["env"].(map[string]string); !ok || len(env) != 0 {
 		t.Errorf("empty env = %v, want empty map", emptyInfo["env"])
+	}
+	if nullInfo := rerunStatusInfo("null"); nullInfo != nil {
+		t.Errorf("null spec info = %v, want nil", nullInfo)
 	}
 }
 
@@ -237,26 +310,208 @@ func TestEffectiveRerunEnvReachesLauncher(t *testing.T) {
 		GitRepoUrl:  "git@gitlab.example.com:group/order-service.git",
 		QueryParams: map[string]string{"DEPLOY_ENV": "prod", "OLD_FLAG": "0", "KEEP": "yes"},
 	}
-	effective, err := applyRerunEnv(spec.QueryParams, rerunEnvRequest{
+	nextSpec, diff, err := prepareRerunSpec(spec, rerunEnvRequest{
 		EnvOverrides: map[string]string{"DEPLOY_ENV": "staging", "NEW_FLAG": "1"},
 		EnvRemove:    []string{"OLD_FLAG"},
-	})
+	}, true)
 	if err != nil {
-		t.Fatalf("applyRerunEnv: %v", err)
+		t.Fatalf("prepareRerunSpec: %v", err)
 	}
-	spec.QueryParams = effective
+	if !diff.HasChanges() {
+		t.Error("diff.HasChanges() = false, want true")
+	}
+	if !nextSpec.SkipPlatformReport {
+		t.Error("SkipPlatformReport = false, want true for an env-changed rerun")
+	}
+	if spec.QueryParams["DEPLOY_ENV"] != "prod" {
+		t.Error("base spec was mutated")
+	}
 
-	job := srv.launcherFromSpec(spec).CreateJob(srv.config.Host)
+	job := srv.launcherFromSpec(nextSpec).CreateJob(srv.config.Host)
 	env := map[string]string{}
 	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
 		env[e.Name] = e.Value
 	}
-	for k, want := range map[string]string{"DEPLOY_ENV": "staging", "NEW_FLAG": "1", "KEEP": "yes"} {
+	for k, want := range map[string]string{"DEPLOY_ENV": "staging", "NEW_FLAG": "1", "KEEP": "yes", "SKIP_PLATFORM_REPORT": "true"} {
 		if env[k] != want {
 			t.Errorf("env[%s] = %q, want %q", k, env[k], want)
 		}
 	}
 	if _, exists := env["OLD_FLAG"]; exists {
 		t.Errorf("env still contains removed OLD_FLAG: %q", env["OLD_FLAG"])
+	}
+
+	// A rerun of the env-changed run (no body) keeps the isolated reporting
+	// flag persisted in its spec.
+	chained, _, err := prepareRerunSpec(nextSpec, rerunEnvRequest{}, false)
+	if err != nil {
+		t.Fatalf("prepareRerunSpec chained: %v", err)
+	}
+	if !chained.SkipPlatformReport {
+		t.Error("chained rerun lost SkipPlatformReport")
+	}
+	chainedJob := srv.launcherFromSpec(chained).CreateJob(srv.config.Host)
+	chainedEnv := map[string]string{}
+	for _, e := range chainedJob.Spec.Template.Spec.Containers[0].Env {
+		chainedEnv[e.Name] = e.Value
+	}
+	if chainedEnv["SKIP_PLATFORM_REPORT"] != "true" {
+		t.Errorf("chained rerun env SKIP_PLATFORM_REPORT = %q, want true", chainedEnv["SKIP_PLATFORM_REPORT"])
+	}
+}
+
+func TestPrepareRerunSpec(t *testing.T) {
+	base := model.JobSpec{
+		Platform:    "GitLab",
+		JobName:     "build",
+		Image:       "img:1",
+		CommitSha:   "abc",
+		ReportSha:   "abc",
+		Trigger:     "PUSH",
+		GitRepoUrl:  "git@gitlab.example.com:g/p.git",
+		QueryParams: map[string]string{"DEPLOY_ENV": "prod"},
+	}
+
+	t.Run("same value override is not a change", func(t *testing.T) {
+		next, diff, err := prepareRerunSpec(base, rerunEnvRequest{
+			EnvOverrides: map[string]string{"DEPLOY_ENV": "prod"},
+			EnvRemove:    []string{"NOT_PRESENT"},
+		}, true)
+		if err != nil {
+			t.Fatalf("prepareRerunSpec: %v", err)
+		}
+		if diff.HasChanges() {
+			t.Errorf("diff = %+v, want no changes", diff)
+		}
+		if next.SkipPlatformReport {
+			t.Error("SkipPlatformReport = true, want false when env is unchanged")
+		}
+	})
+
+	t.Run("unchanged spec retains existing report flag", func(t *testing.T) {
+		isolated := base
+		isolated.SkipPlatformReport = true
+		next, _, err := prepareRerunSpec(isolated, rerunEnvRequest{}, false)
+		if err != nil {
+			t.Fatalf("prepareRerunSpec: %v", err)
+		}
+		if !next.SkipPlatformReport {
+			t.Error("SkipPlatformReport = false, want true preserved")
+		}
+	})
+
+	t.Run("publish job env change is rejected", func(t *testing.T) {
+		publish := base
+		publish.JobName = "publish-release"
+		for _, tc := range []struct {
+			name string
+			req  rerunEnvRequest
+		}{
+			{"add", rerunEnvRequest{EnvOverrides: map[string]string{"DEP_BRANCH": "other"}}},
+			{"override", rerunEnvRequest{EnvOverrides: map[string]string{"DEPLOY_ENV": "staging"}}},
+			{"remove", rerunEnvRequest{EnvRemove: []string{"DEPLOY_ENV"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := prepareRerunSpec(publish, tc.req, true); err == nil || !strings.Contains(err.Error(), "publish") {
+					t.Fatalf("err = %v, want publish restriction error", err)
+				}
+			})
+		}
+		// Case-insensitive detection.
+		upper := publish
+		upper.JobName = "Publish"
+		if _, _, err := prepareRerunSpec(upper, rerunEnvRequest{EnvOverrides: map[string]string{"X": "1"}}, true); err == nil {
+			t.Error("expected uppercase publish job env change to be rejected")
+		}
+		// As-is retry and same-value override remain allowed.
+		if _, _, err := prepareRerunSpec(publish, rerunEnvRequest{}, false); err != nil {
+			t.Errorf("as-is publish rerun rejected: %v", err)
+		}
+		if _, _, err := prepareRerunSpec(publish, rerunEnvRequest{EnvOverrides: map[string]string{"DEPLOY_ENV": "prod"}}, true); err != nil {
+			t.Errorf("same-value publish rerun rejected: %v", err)
+		}
+	})
+
+	t.Run("serialized spec size is capped", func(t *testing.T) {
+		overrides := make(map[string]string)
+		for i := 0; i < 9; i++ {
+			overrides[string(rune('A'+i))+"_VAR"] = strings.Repeat("x", maxEnvValueLength)
+		}
+		_, _, err := prepareRerunSpec(base, rerunEnvRequest{EnvOverrides: overrides}, true)
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("err = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("invalid env body is rejected", func(t *testing.T) {
+		if _, _, err := prepareRerunSpec(base, rerunEnvRequest{EnvOverrides: map[string]string{"BAD-KEY": "1"}}, true); err == nil {
+			t.Fatal("expected invalid env name error")
+		}
+	})
+}
+
+// TestReservedEnvNamesCoverLauncherInjection guards the hand-maintained
+// reserved list against drift whenever the launcher adds a system env var.
+func TestReservedEnvNamesCoverLauncherInjection(t *testing.T) {
+	cfg := model.Config{Host: "http://neutron.local"}
+	cfg.Kubernetes.Namespace = "default"
+	cfg.BaseConfig = map[string]model.CodeBase{
+		"GitLab": {Url: "https://gitlab.example.com", Token: "tok", SkipTLSVerify: true},
+	}
+	srv := &Server{config: cfg, clientSet: fake.NewSimpleClientset()}
+
+	spec := model.JobSpec{
+		Platform:           "GitLab",
+		JobName:            "build",
+		Image:              "img:1",
+		ProjectId:          "1",
+		CommitSha:          "abc",
+		ReportSha:          "abc",
+		Trigger:            "MR",
+		GitRepoUrl:         "git@gitlab.example.com:g/p.git",
+		TargetBranch:       "main",
+		SkipPlatformReport: true,
+	}
+	job := srv.launcherFromSpec(spec).CreateJob(cfg.Host)
+	assertReserved(t, "main container", job.Spec.Template.Spec.Containers[0].Env)
+	for _, ic := range job.Spec.Template.Spec.InitContainers {
+		if ic.Name == "init" {
+			assertReserved(t, "init container", ic.Env)
+		}
+	}
+
+	// SkipTriggerCheck is only injected when the runner config sets it.
+	rc := model.RunnerConfig{
+		SkipTriggerCheck:   true,
+		SkipPlatformReport: true,
+		GitRepoUrl:         "git@gitlab.example.com:g/p.git",
+		JobName:            "build",
+	}
+	skipJob := srv.buildLauncher(rc, "img:1", nil, "GitLab", nil).CreateJob(cfg.Host)
+	assertReserved(t, "direct launcher", skipJob.Spec.Template.Spec.Containers[0].Env)
+}
+
+func assertReserved(t *testing.T, label string, envs []v1.EnvVar) {
+	t.Helper()
+	for _, e := range envs {
+		if _, ok := reservedEnvNames[e.Name]; !ok {
+			t.Errorf("%s injects %q which is missing from reservedEnvNames", label, e.Name)
+		}
+	}
+}
+
+func TestParamsFromSpecIncludesRerunFrom(t *testing.T) {
+	spec := model.JobSpec{
+		CommitSha:   "abc",
+		Trigger:     "PUSH",
+		QueryParams: map[string]string{"A": "1"},
+		RerunFrom:   "neutron-p-build-261222000000-aaaa",
+	}
+	params := paramsFromSpec(spec)
+	if params.RerunFrom != spec.RerunFrom {
+		t.Errorf("RerunFrom = %q, want %q", params.RerunFrom, spec.RerunFrom)
+	}
+	if params.Ref != "abc" || params.Env["A"] != "1" {
+		t.Errorf("params = %+v, unexpected ref/env", params)
 	}
 }
