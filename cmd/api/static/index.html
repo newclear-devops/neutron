@@ -573,13 +573,17 @@
     // indefinitely, indistinguishable from a page that is merely still working.
     // Cap it and surface the failure instead.
     var REQUEST_TIMEOUT_MS = 20000;
+    // Rerun job creation can wait on the server-side 30s launch timeout, so
+    // allow slightly longer than that before reporting a client timeout.
+    var RERUN_SUBMIT_TIMEOUT_MS = 40000;
 
-    function fetchWithTimeout(url, options) {
+    function fetchWithTimeout(url, options, timeoutMs) {
         var timer = null;
         var opts = options ? Object.assign({}, options) : {};
+        var timeout = typeof timeoutMs === 'number' ? timeoutMs : REQUEST_TIMEOUT_MS;
         var controller = window.AbortController ? new AbortController() : null;
         if (controller) {
-            timer = setTimeout(function() { controller.abort(); }, REQUEST_TIMEOUT_MS);
+            timer = setTimeout(function() { controller.abort(); }, timeout);
             opts.signal = controller.signal;
         }
         return fetch(url, opts)
@@ -587,7 +591,7 @@
             .catch(function(err) {
                 clearTimeout(timer);
                 if (err && err.name === 'AbortError') {
-                    throw new Error('request timed out after ' + (REQUEST_TIMEOUT_MS / 1000) + 's');
+                    throw new Error('request timed out after ' + (timeout / 1000) + 's');
                 }
                 throw err;
             });
@@ -2394,7 +2398,7 @@
             '<p class="rerun-note">A new run will be created; the original run and its history are kept. ' +
                 'Commit, ref, steps, image and resources stay unchanged.</p>' +
             (isPublishJob ? '<p class="rerun-publish-note" id="rerunPublishNote">Publish jobs can only be rerun as-is. ' +
-                'Environment variable changes are not allowed; reset changes to rerun.</p>' : '') +
+                'Environment variables are read-only for publish jobs.</p>' : '') +
             '<div class="rerun-alert" id="rerunAlert" style="display:none"></div>' +
             '<div class="rerun-scroll">' +
                 '<p class="rerun-section-title">Environment variables</p>' +
@@ -2403,8 +2407,8 @@
                     'System variables are read-only. Each value is limited to 8192 bytes (UTF-8).</p>' +
                 '<div class="rerun-env-list" id="rerunEnvRows"></div>' +
                 '<div class="rerun-tools">' +
-                    '<button type="button" class="rerun-link-btn" id="rerunAddBtn">＋ Add variable</button>' +
-                    '<button type="button" class="rerun-link-btn" id="rerunResetBtn">Reset to original</button>' +
+                    '<button type="button" class="rerun-link-btn" id="rerunAddBtn"' + (isPublishJob ? ' disabled' : '') + '>＋ Add variable</button>' +
+                    '<button type="button" class="rerun-link-btn" id="rerunResetBtn"' + (isPublishJob ? ' disabled' : '') + '>Reset to original</button>' +
                 '</div>' +
                 '<p class="rerun-default-dep" id="rerunDefaultDep" style="display:none"></p>' +
             '</div>' +
@@ -2438,18 +2442,18 @@
                         html +=
                             '<div class="' + cls + '" data-idx="' + i + '">' +
                                 '<span class="rerun-env-key" title="' + escAttr(r.key) + '">' + escHtml(r.key) + '</span>' +
-                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false"' + (r.removed ? ' disabled' : '') + '>' +
+                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false"' + ((r.removed || isPublishJob) ? ' disabled' : '') + '>' +
                                 '<span class="rerun-badge ' + label + '">' + label + '</span>' +
-                                '<button type="button" class="rerun-row-btn" data-action="toggle-remove" title="' + (r.removed ? 'Undo remove' : 'Remove variable') + '">' + (r.removed ? 'Undo' : '&times;') + '</button>' +
+                                '<button type="button" class="rerun-row-btn" data-action="toggle-remove" title="' + (isPublishJob ? 'Environment variables are read-only for publish jobs' : (r.removed ? 'Undo remove' : 'Remove variable')) + '"' + (isPublishJob ? ' disabled' : '') + '>' + (r.removed ? 'Undo' : '&times;') + '</button>' +
                                 '<div class="rerun-env-error" style="display:' + (r.error ? 'block' : 'none') + '">' + escHtml(r.error) + '</div>' +
                             '</div>';
                     } else {
                         html +=
                             '<div class="rerun-env-row added" data-idx="' + i + '">' +
-                                '<input type="text" class="rerun-env-input rerun-env-key-input" data-field="key" value="' + escAttr(r.key) + '" placeholder="KEY" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">' +
-                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false">' +
+                                '<input type="text" class="rerun-env-input rerun-env-key-input" data-field="key" value="' + escAttr(r.key) + '" placeholder="KEY" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"' + (isPublishJob ? ' disabled' : '') + '>' +
+                                '<input type="text" class="rerun-env-input rerun-env-value" data-field="value" value="' + escAttr(r.value) + '" placeholder="(empty)" autocomplete="off" spellcheck="false"' + (isPublishJob ? ' disabled' : '') + '>' +
                                 '<span class="rerun-badge added">added</span>' +
-                                '<button type="button" class="rerun-row-btn" data-action="remove-added" title="Remove variable">&times;</button>' +
+                                '<button type="button" class="rerun-row-btn" data-action="remove-added" title="' + (isPublishJob ? 'Environment variables are read-only for publish jobs' : 'Remove variable') + '"' + (isPublishJob ? ' disabled' : '') + '>&times;</button>' +
                                 '<div class="rerun-env-error" style="display:' + (r.error ? 'block' : 'none') + '">' + escHtml(r.error) + '</div>' +
                             '</div>';
                     }
@@ -2577,18 +2581,28 @@
         }
 
         function refreshSummary() {
-            var counts = analyzeRerunRows(false).counts;
+            var analysis = analyzeRerunRows(false);
+            var counts = analysis.counts;
+            var hasChanges = !!(counts.added || counts.modified || counts.removed);
             var parts = [];
             if (counts.added) parts.push(counts.added + ' added');
             if (counts.modified) parts.push(counts.modified + ' modified');
             if (counts.removed) parts.push(counts.removed + ' removed');
+            var summaryText;
+            if (hasChanges) {
+                summaryText = 'Changes: ' + parts.join(' · ');
+                if (analysis.errors) summaryText += ' · ' + analysis.errors + ' invalid';
+            } else if (analysis.errors) {
+                summaryText = analysis.errors + ' invalid';
+            } else {
+                summaryText = 'No changes';
+            }
             var summaryEl = document.getElementById('rerunSummary');
-            if (summaryEl) summaryEl.textContent = parts.length ? 'Changes: ' + parts.join(' · ') : 'No changes';
+            if (summaryEl) summaryEl.textContent = summaryText;
             var submitBtn = document.getElementById('rerunSubmitBtn');
             if (submitBtn && !state.submitting) {
-                var hasChanges = parts.length > 0;
                 submitBtn.textContent = hasChanges ? 'Rerun with changes' : 'Rerun';
-                if (publishChangesBlocked(hasChanges)) {
+                if (publishChangesBlocked(hasChanges || analysis.errors > 0)) {
                     submitBtn.disabled = true;
                     submitBtn.title = 'Publish jobs can only be rerun as-is';
                 } else {
@@ -2625,7 +2639,8 @@
                 if (submitBtn) submitBtn.textContent = 'Rerunning…';
             } else {
                 renderRows();
-                var ids = ['rerunCloseBtn', 'rerunAddBtn', 'rerunResetBtn', 'rerunCancelBtn', 'rerunSubmitBtn'];
+                var ids = ['rerunCloseBtn', 'rerunCancelBtn', 'rerunSubmitBtn'];
+                if (!isPublishJob) ids.push('rerunAddBtn', 'rerunResetBtn');
                 for (var j = 0; j < ids.length; j++) {
                     var el = document.getElementById(ids[j]);
                     if (el) el.disabled = false;
@@ -2669,7 +2684,7 @@
                 showAlert(msg || 'Rerun failed', 'error');
             }
 
-            fetchWithTimeout('/api/jobs/' + encodeURIComponent(state.jobName) + '/rerun', opts)
+            fetchWithTimeout('/api/jobs/' + encodeURIComponent(state.jobName) + '/rerun', opts, RERUN_SUBMIT_TIMEOUT_MS)
                 .then(function(r) {
                     return r.text().then(function(text) {
                         var data = {};

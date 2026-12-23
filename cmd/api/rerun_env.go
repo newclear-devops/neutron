@@ -80,7 +80,7 @@ func (o *rerunEnvOverrides) UnmarshalJSON(data []byte) error {
 	}
 	var raw map[string]*string
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
-		return errors.New("env_overrides must be a JSON object")
+		return errors.New("env_overrides must be a JSON object of string values")
 	}
 	keys := make([]string, 0, len(raw))
 	for key := range raw {
@@ -169,20 +169,27 @@ func isValidEnvName(name string) bool {
 type rerunEnvClass int
 
 const (
-	rerunEnvUserExisting rerunEnvClass = iota // class A: already in spec.query_params
-	rerunEnvSystem                            // classes B/C: launcher-injected system variable
-	rerunEnvNew                               // new user variable
+	rerunEnvUserExisting       rerunEnvClass = iota // class A: already in spec.query_params
+	rerunEnvLegacySystemShadow                      // reserved name present in legacy QueryParams
+	rerunEnvSystem                                  // classes B/C: launcher-injected system variable
+	rerunEnvNew                                     // new user variable
 )
 
 // classifyRerunEnvKey makes the edit policy explicit: existing trigger params
 // are modifiable, launcher system variables are immutable, and other keys are
-// new additions.
+// new additions. A legacy webhook query param that shadows a reserved name is
+// removable (it only drops the shadow), but remains non-modifiable.
 func classifyRerunEnvKey(base map[string]string, key string) rerunEnvClass {
-	if _, ok := base[key]; ok {
-		return rerunEnvUserExisting
-	}
-	if _, ok := reservedEnvNames[key]; ok {
+	_, inBase := base[key]
+	_, reserved := reservedEnvNames[key]
+	if reserved {
+		if inBase {
+			return rerunEnvLegacySystemShadow
+		}
 		return rerunEnvSystem
+	}
+	if inBase {
+		return rerunEnvUserExisting
 	}
 	return rerunEnvNew
 }
@@ -194,7 +201,7 @@ func applyRerunEnv(base map[string]string, req rerunEnvRequest) (map[string]stri
 	removeSet := make(map[string]struct{}, len(req.EnvRemove))
 	for _, key := range req.EnvRemove {
 		switch classifyRerunEnvKey(base, key) {
-		case rerunEnvUserExisting:
+		case rerunEnvUserExisting, rerunEnvLegacySystemShadow:
 			// Class A: a user variable from the original trigger (including a
 			// legacy webhook query param that happened to shadow a system name
 			// or has an invalid env name) can be removed.
@@ -218,9 +225,11 @@ func applyRerunEnv(base map[string]string, req rerunEnvRequest) (map[string]stri
 		if !isValidEnvName(key) {
 			return nil, fmt.Errorf("invalid environment variable name: %q", key)
 		}
-		if classifyRerunEnvKey(base, key) == rerunEnvSystem {
+		switch classifyRerunEnvKey(base, key) {
+		case rerunEnvSystem, rerunEnvLegacySystemShadow:
 			// Existing system/derived variables (classes B/C) cannot be
-			// modified, and a new variable cannot reuse their name either.
+			// modified, even if a legacy query param shadowed the name; a new
+			// variable cannot reuse their name either.
 			return nil, fmt.Errorf("environment variable %q is reserved and cannot be modified", key)
 		}
 		if len(value) > maxEnvValueLength {

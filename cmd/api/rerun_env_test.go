@@ -30,7 +30,7 @@ func TestParseRerunEnvRequest(t *testing.T) {
 		{name: "trailing garbage", body: `{} extra`, wantBody: false, wantErr: true},
 		{name: "top-level null", body: `null`, wantBody: false, wantErr: true},
 		{name: "top-level array", body: `[]`, wantBody: false, wantErr: true},
-		{name: "non-string override value", body: `{"env_overrides":{"DEP_BRANCH":123}}`, wantBody: false, wantErr: true},
+		{name: "non-string override value", body: `{"env_overrides":{"DEP_BRANCH":123}}`, wantBody: false, wantErr: true, errContains: `string values`},
 		{name: "null env_overrides object", body: `{"env_overrides":null}`, wantBody: false, wantErr: true, errContains: `env_overrides`},
 	}
 	for _, tc := range cases {
@@ -179,6 +179,11 @@ func TestApplyRerunEnv(t *testing.T) {
 		for _, key := range []string{"FULL_JOB_NAME", "NEUTRON_API_URL", "CODEBASE_TOKEN", "TARGET_BRANCH"} {
 			if _, err := applyRerunEnv(nil, rerunEnvRequest{EnvOverrides: map[string]string{key: "x"}}); err == nil || !strings.Contains(err.Error(), "reserved") {
 				t.Errorf("override %q err = %v, want reserved error", key, err)
+			}
+			// A legacy base shadow must still not allow modifying the system
+			// variable through env_overrides.
+			if _, err := applyRerunEnv(map[string]string{key: "legacy"}, rerunEnvRequest{EnvOverrides: map[string]string{key: "evil"}}); err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Errorf("override base-shadow %q err = %v, want reserved error", key, err)
 			}
 			// A reserved name that does not exist in the trigger env is a
 			// system variable and cannot be removed.
