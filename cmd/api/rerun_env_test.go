@@ -13,10 +13,11 @@ import (
 
 func TestParseRerunEnvRequest(t *testing.T) {
 	cases := []struct {
-		name     string
-		body     string
-		wantBody bool
-		wantErr  bool
+		name        string
+		body        string
+		wantBody    bool
+		wantErr     bool
+		errContains string
 	}{
 		{name: "empty", body: "", wantBody: false},
 		{name: "whitespace", body: "  \n\t", wantBody: false},
@@ -29,12 +30,17 @@ func TestParseRerunEnvRequest(t *testing.T) {
 		{name: "trailing garbage", body: `{} extra`, wantBody: false, wantErr: true},
 		{name: "top-level null", body: `null`, wantBody: false, wantErr: true},
 		{name: "top-level array", body: `[]`, wantBody: false, wantErr: true},
+		{name: "non-string override value", body: `{"env_overrides":{"DEP_BRANCH":123}}`, wantBody: false, wantErr: true},
+		{name: "null env_overrides object", body: `{"env_overrides":null}`, wantBody: false, wantErr: true, errContains: `env_overrides`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req, hasBody, err := parseRerunEnvRequest(strings.NewReader(tc.body))
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.errContains != "" && (err == nil || !strings.Contains(err.Error(), tc.errContains)) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.errContains)
 			}
 			if hasBody != tc.wantBody {
 				t.Fatalf("hasBody = %v, want %v", hasBody, tc.wantBody)
@@ -49,6 +55,46 @@ func TestParseRerunEnvRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRerunEnvOverrideNullEmptyAndOmitted(t *testing.T) {
+	base := map[string]string{"DEP_BRANCH": "main"}
+
+	t.Run("null is rejected", func(t *testing.T) {
+		_, _, err := parseRerunEnvRequest(strings.NewReader(`{"env_overrides":{"DEP_BRANCH":null}}`))
+		if err == nil || !strings.Contains(err.Error(), "DEP_BRANCH") || !strings.Contains(err.Error(), "null") {
+			t.Fatalf("err = %v, want null rejection naming DEP_BRANCH", err)
+		}
+	})
+
+	t.Run("empty string sets empty value", func(t *testing.T) {
+		req, hasBody, err := parseRerunEnvRequest(strings.NewReader(`{"env_overrides":{"DEP_BRANCH":""}}`))
+		if err != nil || !hasBody {
+			t.Fatalf("parse: hasBody=%v err=%v", hasBody, err)
+		}
+		got, err := applyRerunEnv(base, req)
+		if err != nil {
+			t.Fatalf("applyRerunEnv: %v", err)
+		}
+		v, ok := got["DEP_BRANCH"]
+		if !ok || v != "" {
+			t.Errorf("effective = %v, want DEP_BRANCH set to empty string", got)
+		}
+	})
+
+	t.Run("omitted key keeps original value", func(t *testing.T) {
+		req, hasBody, err := parseRerunEnvRequest(strings.NewReader(`{}`))
+		if err != nil || !hasBody {
+			t.Fatalf("parse: hasBody=%v err=%v", hasBody, err)
+		}
+		got, err := applyRerunEnv(base, req)
+		if err != nil {
+			t.Fatalf("applyRerunEnv: %v", err)
+		}
+		if got["DEP_BRANCH"] != "main" {
+			t.Errorf("effective = %v, want DEP_BRANCH preserved as main", got)
+		}
+	})
 }
 
 func TestParseRerunEnvRequestTooLarge(t *testing.T) {
@@ -129,17 +175,45 @@ func TestApplyRerunEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("reserved names are rejected for overrides but can be removed", func(t *testing.T) {
+	t.Run("reserved names cannot be overridden but legacy base shadows can be removed", func(t *testing.T) {
 		for _, key := range []string{"FULL_JOB_NAME", "NEUTRON_API_URL", "CODEBASE_TOKEN", "TARGET_BRANCH"} {
 			if _, err := applyRerunEnv(nil, rerunEnvRequest{EnvOverrides: map[string]string{key: "x"}}); err == nil || !strings.Contains(err.Error(), "reserved") {
 				t.Errorf("override %q err = %v, want reserved error", key, err)
 			}
+			// A reserved name that does not exist in the trigger env is a
+			// system variable and cannot be removed.
+			if _, err := applyRerunEnv(map[string]string{"KEEP": "1"}, rerunEnvRequest{EnvRemove: []string{key}}); err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Errorf("remove non-base %q err = %v, want reserved error", key, err)
+			}
+			// A historical webhook query param shadowing a reserved name is
+			// still class A and may be removed, restoring the system value.
 			got, err := applyRerunEnv(map[string]string{key: "legacy", "KEEP": "1"}, rerunEnvRequest{EnvRemove: []string{key}})
 			if err != nil {
-				t.Errorf("remove %q returned error: %v", key, err)
+				t.Errorf("remove inherited-shadow %q returned error: %v", key, err)
 			} else if _, exists := got[key]; exists || got["KEEP"] != "1" {
-				t.Errorf("remove %q effective = %v, want key removed and KEEP preserved", key, got)
+				t.Errorf("remove inherited-shadow %q effective = %v, want key removed and KEEP preserved", key, got)
 			}
+		}
+	})
+
+	t.Run("only user trigger env can be modified and new vars can be added", func(t *testing.T) {
+		base := map[string]string{
+			"DEPLOY_ENV": "prod",
+			"TEST_SUITE": "full",
+		}
+		got, err := applyRerunEnv(base, rerunEnvRequest{
+			EnvOverrides: map[string]string{
+				"TEST_SUITE":   "smoke", // existing class A variable: allowed
+				"FEATURE_FLAG": "on",    // brand-new variable: allowed
+			},
+			EnvRemove: []string{"DEPLOY_ENV"}, // existing class A variable: allowed
+		})
+		if err != nil {
+			t.Fatalf("applyRerunEnv error: %v", err)
+		}
+		want := map[string]string{"TEST_SUITE": "smoke", "FEATURE_FLAG": "on"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("effective = %v, want %v", got, want)
 		}
 	})
 
@@ -276,6 +350,13 @@ func TestRerunStatusInfo(t *testing.T) {
 	}
 	if len(reserved) > 1 && reserved[0] > reserved[1] {
 		t.Errorf("reserved names are not sorted: %v", reserved)
+	}
+	if publish, ok := info["publish"].(bool); !ok || publish {
+		t.Errorf("publish = %v, want false for a normal job", info["publish"])
+	}
+	publishInfo := rerunStatusInfo(marshalSpec(model.JobSpec{JobName: "publish-release"}))
+	if publish, ok := publishInfo["publish"].(bool); !ok || !publish {
+		t.Errorf("publish = %v, want true for a publish job", publishInfo["publish"])
 	}
 	emptyInfo := rerunStatusInfo(marshalSpec(model.JobSpec{JobName: "build"}))
 	if emptyInfo == nil {

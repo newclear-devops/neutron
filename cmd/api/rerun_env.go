@@ -24,11 +24,14 @@ const (
 	maxStoredRerunJSONBytes = 65535
 )
 
-// reservedEnvNames are the variables the launcher itself injects into every
-// pipeline container. Allowing a rerun override to set one would silently break
-// the runner (wrong job key, broken reporting URL, leaked/shadowed credentials),
-// so overrides for these names are rejected. Inherited values from an older webhook
-// are left alone so existing jobs remain rerunnable.
+// reservedEnvNames are the system/derived environment variables injected by
+// the launcher from the task spec, trigger metadata, server config, or the
+// Kubernetes downward API (classification classes B and C). Reruns may modify
+// or remove only existing user-trigger variables (class A, stored in
+// spec.QueryParams) and add new non-reserved variables. Existing system
+// variables are immutable: an override or removal of a reserved name is
+// rejected so a rerun cannot change the task's identity, credentials, or
+// platform flags.
 var reservedEnvNames = map[string]struct{}{
 	"CODEBASE_TOKEN":       {},
 	"CODEBASE_URL":         {},
@@ -64,11 +67,42 @@ func sortedReservedEnvNames() []string {
 	return names
 }
 
+// rerunEnvOverrides exists so a null value in env_overrides is rejected
+// instead of silently decoding into an empty string. A null entry would
+// otherwise clear a previously set variable and run the job with the wrong
+// (often default) input.
+type rerunEnvOverrides map[string]string
+
+func (o *rerunEnvOverrides) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("env_overrides must be a JSON object")
+	}
+	var raw map[string]*string
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return errors.New("env_overrides must be a JSON object")
+	}
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make(rerunEnvOverrides, len(raw))
+	for _, key := range keys {
+		if raw[key] == nil {
+			return fmt.Errorf("environment variable %q value cannot be null", key)
+		}
+		out[key] = *raw[key]
+	}
+	*o = out
+	return nil
+}
+
 // rerunEnvRequest is the optional body of POST /api/jobs/:jobName/rerun.
 // env_overrides are applied on top of the original spec's query_params and
 // env_remove deletes inherited keys from the effective environment.
 type rerunEnvRequest struct {
-	EnvOverrides map[string]string `json:"env_overrides"`
+	EnvOverrides rerunEnvOverrides `json:"env_overrides"`
 	EnvRemove    []string          `json:"env_remove"`
 }
 
@@ -131,30 +165,63 @@ func isValidEnvName(name string) bool {
 	return true
 }
 
+// rerunEnvClass classifies a variable key for rerun edits.
+type rerunEnvClass int
+
+const (
+	rerunEnvUserExisting rerunEnvClass = iota // class A: already in spec.query_params
+	rerunEnvSystem                            // classes B/C: launcher-injected system variable
+	rerunEnvNew                               // new user variable
+)
+
+// classifyRerunEnvKey makes the edit policy explicit: existing trigger params
+// are modifiable, launcher system variables are immutable, and other keys are
+// new additions.
+func classifyRerunEnvKey(base map[string]string, key string) rerunEnvClass {
+	if _, ok := base[key]; ok {
+		return rerunEnvUserExisting
+	}
+	if _, ok := reservedEnvNames[key]; ok {
+		return rerunEnvSystem
+	}
+	return rerunEnvNew
+}
+
 // applyRerunEnv computes the effective environment for a rerun from the
 // original spec's query_params plus the requested overrides/removals. The
 // returned map is always a fresh copy and never shares storage with base.
 func applyRerunEnv(base map[string]string, req rerunEnvRequest) (map[string]string, error) {
 	removeSet := make(map[string]struct{}, len(req.EnvRemove))
 	for _, key := range req.EnvRemove {
-		// Historical webhook query params were not name-validated (for example
-		// "build-mode"), so allow removing any key that actually exists in base.
-		// Keys absent from base still need a valid name.
-		if _, inBase := base[key]; !inBase && !isValidEnvName(key) {
-			return nil, fmt.Errorf("invalid environment variable name: %q", key)
+		switch classifyRerunEnvKey(base, key) {
+		case rerunEnvUserExisting:
+			// Class A: a user variable from the original trigger (including a
+			// legacy webhook query param that happened to shadow a system name
+			// or has an invalid env name) can be removed.
+			removeSet[key] = struct{}{}
+		case rerunEnvSystem:
+			// A system/derived variable that does not live in QueryParams is
+			// immutable; silently ignoring this removal would hide the attempt.
+			return nil, fmt.Errorf("environment variable %q is reserved and cannot be removed", key)
+		default:
+			// Keys absent from base still need a valid name; removing an absent
+			// user variable remains an idempotent no-op. Track it in removeSet
+			// so overriding and removing the same key is still rejected.
+			if !isValidEnvName(key) {
+				return nil, fmt.Errorf("invalid environment variable name: %q", key)
+			}
+			removeSet[key] = struct{}{}
 		}
-		// Removing a reserved name from the inherited query_params is safe:
-		// it only drops an old webhook override, the launcher still injects
-		// its own system variables. Only setting one is rejected below.
-		removeSet[key] = struct{}{}
 	}
 
 	for key, value := range req.EnvOverrides {
 		if !isValidEnvName(key) {
 			return nil, fmt.Errorf("invalid environment variable name: %q", key)
 		}
-		if _, reserved := reservedEnvNames[key]; reserved {
-			return nil, fmt.Errorf("environment variable %q is reserved", key)
+		if classifyRerunEnvKey(base, key) == rerunEnvSystem {
+			// Existing system/derived variables (classes B/C) cannot be
+			// modified, and a new variable cannot reuse their name either.
+			return nil, fmt.Errorf("environment variable %q is reserved and cannot be modified", key)
 		}
 		if len(value) > maxEnvValueLength {
 			return nil, fmt.Errorf("environment variable %q value is too long (max %d bytes)", key, maxEnvValueLength)

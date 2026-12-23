@@ -220,6 +220,11 @@
         }
         .rerun-meta { font-size: 1.2rem; color: #606c76; margin: 0 0 8px; }
         .rerun-note { font-size: 1.3rem; color: #606c76; line-height: 1.6; margin: 0 0 10px; }
+        .rerun-publish-note {
+            font-size: 1.2rem; line-height: 1.5; color: #92400e;
+            background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px;
+            padding: 8px 12px; margin: 8px 0;
+        }
         .rerun-alert {
             font-size: 1.3rem; line-height: 1.5; border-radius: 4px; padding: 8px 12px;
             margin: 8px 0; border: 1px solid #fecaca; background: #fef2f2; color: #b91c1c;
@@ -569,13 +574,15 @@
     // Cap it and surface the failure instead.
     var REQUEST_TIMEOUT_MS = 20000;
 
-    function fetchWithTimeout(url) {
+    function fetchWithTimeout(url, options) {
         var timer = null;
+        var opts = options ? Object.assign({}, options) : {};
         var controller = window.AbortController ? new AbortController() : null;
         if (controller) {
             timer = setTimeout(function() { controller.abort(); }, REQUEST_TIMEOUT_MS);
+            opts.signal = controller.signal;
         }
-        return fetch(url, controller ? { signal: controller.signal } : undefined)
+        return fetch(url, opts)
             .then(function(r) { clearTimeout(timer); return r; })
             .catch(function(err) {
                 clearTimeout(timer);
@@ -2196,6 +2203,7 @@
             jobName: jobName,
             env: rerunEnv,
             reserved: (rerun && Array.isArray(rerun.reserved)) ? rerun.reserved.slice() : [],
+            publish: !!(rerun && rerun.publish),
             params: params || null,
             jobKey: jobKey || ''
         };
@@ -2357,6 +2365,7 @@
             onKey: null
         };
         rerunModalState = state;
+        var isPublishJob = !!ctx.publish;
 
         var overlay = document.createElement('div');
         overlay.className = 'modal-overlay';
@@ -2384,11 +2393,14 @@
             (metaParts.length ? '<p class="rerun-meta">' + metaParts.join(' &middot; ') + '</p>' : '') +
             '<p class="rerun-note">A new run will be created; the original run and its history are kept. ' +
                 'Commit, ref, steps, image and resources stay unchanged.</p>' +
+            (isPublishJob ? '<p class="rerun-publish-note" id="rerunPublishNote">Publish jobs can only be rerun as-is. ' +
+                'Environment variable changes are not allowed; reset changes to rerun.</p>' : '') +
             '<div class="rerun-alert" id="rerunAlert" style="display:none"></div>' +
             '<div class="rerun-scroll">' +
                 '<p class="rerun-section-title">Environment variables</p>' +
                 '<p class="rerun-hint">Values are shown in plain text on the status page and in the Pod environment. ' +
-                    'Each value is limited to 8192 bytes (UTF-8).</p>' +
+                    'Only variables from the original trigger can be changed or removed; new variables can be added. ' +
+                    'System variables are read-only. Each value is limited to 8192 bytes (UTF-8).</p>' +
                 '<div class="rerun-env-list" id="rerunEnvRows"></div>' +
                 '<div class="rerun-tools">' +
                     '<button type="button" class="rerun-link-btn" id="rerunAddBtn">＋ Add variable</button>' +
@@ -2466,46 +2478,106 @@
             refreshSummary();
         }
 
-        function rerunDiffCounts() {
-            var added = 0, modified = 0, removed = 0;
+        // Single validation/diff implementation shared by the live summary and
+        // submit; recordErrors controls whether row errors are written back.
+        function analyzeRerunRows(recordErrors) {
+            var overrides = Object.create(null);
+            var remove = [];
+            var errors = 0;
+            var addedCount = 0, modifiedCount = 0, removedCount = 0;
             var inheritedKeys = Object.create(null);
             var addedSeen = Object.create(null);
+            var activeCount = 0;
+
             for (var i = 0; i < state.rows.length; i++) {
-                var r = state.rows[i];
-                if (r.kind === 'inherited') {
-                    inheritedKeys[r.key] = true;
-                    if (r.removed) {
-                        removed++;
-                    } else if (r.value !== r.baseValue) {
-                        if (!reservedEnv[r.key] && RERUN_ENV_NAME_RE.test(r.key) &&
-                            utf8ByteLength(r.value) <= RERUN_ENV_MAX_VALUE_LEN) {
-                            modified++;
-                        }
-                    }
+                if (state.rows[i].kind === 'inherited') {
+                    inheritedKeys[state.rows[i].key] = true;
                 }
             }
-            for (var j = 0; j < state.rows.length; j++) {
-                var a = state.rows[j];
-                if (a.kind !== 'added') continue;
-                var key = a.key.trim();
-                if (key === '' && a.value === '') continue;
-                // Mirror collectChanges so duplicates/invalid rows are not
-                // counted as a valid change in the summary.
-                if (key === '' || key.length > RERUN_ENV_MAX_KEY_LEN ||
-                    !RERUN_ENV_NAME_RE.test(key) || reservedEnv[key] ||
-                    Object.prototype.hasOwnProperty.call(inheritedKeys, key) ||
-                    Object.prototype.hasOwnProperty.call(addedSeen, key) ||
-                    utf8ByteLength(a.value) > RERUN_ENV_MAX_VALUE_LEN) {
+
+            for (var index = 0; index < state.rows.length; index++) {
+                var r = state.rows[index];
+                if (recordErrors) r.error = '';
+                if (r.kind === 'inherited') {
+                    if (r.removed) {
+                        remove.push(r.key);
+                        removedCount++;
+                        continue;
+                    }
+                    activeCount++;
+                    if (r.value !== r.baseValue) {
+                        var inheritedError = '';
+                        if (reservedEnv[r.key]) {
+                            inheritedError = 'Reserved variable name: ' + r.key;
+                        } else if (!RERUN_ENV_NAME_RE.test(r.key)) {
+                            inheritedError = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
+                        } else if (utf8ByteLength(r.value) > RERUN_ENV_MAX_VALUE_LEN) {
+                            inheritedError = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' bytes)';
+                        }
+                        if (inheritedError) {
+                            if (recordErrors) r.error = inheritedError;
+                            errors++;
+                            continue;
+                        }
+                        modifiedCount++;
+                        overrides[r.key] = r.value;
+                    }
+                    continue;
+                }
+
+                var key = r.key.trim();
+                if (key === '' && r.value === '') continue; // ignore an empty added row
+                var addedError = '';
+                if (key === '') {
+                    addedError = 'Key is required';
+                } else if (key.length > RERUN_ENV_MAX_KEY_LEN) {
+                    addedError = 'Key is too long (max ' + RERUN_ENV_MAX_KEY_LEN + ' characters)';
+                } else if (!RERUN_ENV_NAME_RE.test(key)) {
+                    addedError = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
+                } else if (reservedEnv[key]) {
+                    addedError = 'Reserved variable name: ' + key;
+                } else if (Object.prototype.hasOwnProperty.call(inheritedKeys, key)) {
+                    addedError = 'Duplicate variable name (edit the inherited entry instead)';
+                } else if (Object.prototype.hasOwnProperty.call(addedSeen, key)) {
+                    addedError = 'Duplicate variable name';
+                } else if (utf8ByteLength(r.value) > RERUN_ENV_MAX_VALUE_LEN) {
+                    addedError = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' bytes)';
+                }
+                if (addedError) {
+                    if (recordErrors) r.error = addedError;
+                    errors++;
                     continue;
                 }
                 addedSeen[key] = true;
-                added++;
+                activeCount++;
+                if (recordErrors) r.key = key;
+                addedCount++;
+                overrides[key] = r.value;
             }
-            return { added: added, modified: modified, removed: removed };
+
+            var globalError = '';
+            if (!errors && Object.keys(overrides).length > 0 && activeCount > RERUN_ENV_MAX_COUNT) {
+                globalError = 'Too many environment variables (max ' + RERUN_ENV_MAX_COUNT + ')';
+            }
+            return {
+                overrides: overrides,
+                remove: remove,
+                errors: errors,
+                globalError: globalError,
+                counts: { added: addedCount, modified: modifiedCount, removed: removedCount }
+            };
+        }
+
+        function collectChanges() {
+            return analyzeRerunRows(true);
+        }
+
+        function publishChangesBlocked(hasChanges) {
+            return isPublishJob && hasChanges;
         }
 
         function refreshSummary() {
-            var counts = rerunDiffCounts();
+            var counts = analyzeRerunRows(false).counts;
             var parts = [];
             if (counts.added) parts.push(counts.added + ' added');
             if (counts.modified) parts.push(counts.modified + ' modified');
@@ -2514,7 +2586,15 @@
             if (summaryEl) summaryEl.textContent = parts.length ? 'Changes: ' + parts.join(' · ') : 'No changes';
             var submitBtn = document.getElementById('rerunSubmitBtn');
             if (submitBtn && !state.submitting) {
-                submitBtn.textContent = parts.length ? 'Rerun with changes' : 'Rerun';
+                var hasChanges = parts.length > 0;
+                submitBtn.textContent = hasChanges ? 'Rerun with changes' : 'Rerun';
+                if (publishChangesBlocked(hasChanges)) {
+                    submitBtn.disabled = true;
+                    submitBtn.title = 'Publish jobs can only be rerun as-is';
+                } else {
+                    submitBtn.disabled = false;
+                    submitBtn.title = '';
+                }
             }
         }
 
@@ -2554,101 +2634,6 @@
             }
         }
 
-        function collectChanges() {
-            var overrides = Object.create(null);
-            var remove = [];
-            var errors = 0;
-            var inheritedKeys = Object.create(null);
-            var addedSeen = Object.create(null);
-            var activeCount = 0;
-
-            for (var i = 0; i < state.rows.length; i++) {
-                if (state.rows[i].kind === 'inherited') {
-                    inheritedKeys[state.rows[i].key] = true;
-                    state.rows[i].error = '';
-                }
-            }
-
-            for (var index = 0; index < state.rows.length; index++) {
-                var r = state.rows[index];
-                r.error = '';
-                if (r.kind === 'inherited') {
-                    if (r.removed) {
-                        remove.push(r.key);
-                        continue;
-                    }
-                    activeCount++;
-                    if (r.value !== r.baseValue) {
-                        if (reservedEnv[r.key]) {
-                            r.error = 'Reserved variable name: ' + r.key;
-                            errors++;
-                            continue;
-                        }
-                        if (!RERUN_ENV_NAME_RE.test(r.key)) {
-                            r.error = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
-                            errors++;
-                            continue;
-                        }
-                        if (utf8ByteLength(r.value) > RERUN_ENV_MAX_VALUE_LEN) {
-                            r.error = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' bytes)';
-                            errors++;
-                            continue;
-                        }
-                        overrides[r.key] = r.value;
-                    }
-                    continue;
-                }
-
-                var key = r.key.trim();
-                if (key === '' && r.value === '') continue; // ignore an empty added row
-                if (key === '') {
-                    r.error = 'Key is required';
-                    errors++;
-                    continue;
-                }
-                if (key.length > RERUN_ENV_MAX_KEY_LEN) {
-                    r.error = 'Key is too long (max ' + RERUN_ENV_MAX_KEY_LEN + ' characters)';
-                    errors++;
-                    continue;
-                }
-                if (!RERUN_ENV_NAME_RE.test(key)) {
-                    r.error = 'Invalid variable name (use letters, digits and underscore; cannot start with a digit)';
-                    errors++;
-                    continue;
-                }
-                if (reservedEnv[key]) {
-                    r.error = 'Reserved variable name: ' + key;
-                    errors++;
-                    continue;
-                }
-                if (Object.prototype.hasOwnProperty.call(inheritedKeys, key)) {
-                    r.error = 'Duplicate variable name (edit the inherited entry instead)';
-                    errors++;
-                    continue;
-                }
-                if (Object.prototype.hasOwnProperty.call(addedSeen, key)) {
-                    r.error = 'Duplicate variable name';
-                    errors++;
-                    continue;
-                }
-                if (utf8ByteLength(r.value) > RERUN_ENV_MAX_VALUE_LEN) {
-                    r.error = 'Value is too long (max ' + RERUN_ENV_MAX_VALUE_LEN + ' bytes)';
-                    errors++;
-                    continue;
-                }
-                addedSeen[key] = true;
-                activeCount++;
-                r.key = key;
-                overrides[key] = r.value;
-            }
-
-            var globalError = '';
-            if (!errors && Object.keys(overrides).length > 0 && activeCount > RERUN_ENV_MAX_COUNT) {
-                globalError = 'Too many environment variables (max ' + RERUN_ENV_MAX_COUNT + ')';
-            }
-            return { overrides: overrides, remove: remove, errors: errors, globalError: globalError };
-        }
-
         function submitRerun() {
             if (state.submitting) return;
             var result = collectChanges();
@@ -2666,6 +2651,10 @@
             }
             var hasOverrides = Object.keys(result.overrides).length > 0;
             var hasChanges = hasOverrides || result.remove.length > 0;
+            if (publishChangesBlocked(hasChanges)) {
+                showAlert('Publish jobs can only be rerun as-is; environment variable changes are not allowed.', 'error');
+                return;
+            }
             var opts = { method: 'POST' };
             if (hasChanges) {
                 opts.headers = { 'Content-Type': 'application/json' };
@@ -2680,7 +2669,7 @@
                 showAlert(msg || 'Rerun failed', 'error');
             }
 
-            fetch('/api/jobs/' + encodeURIComponent(state.jobName) + '/rerun', opts)
+            fetchWithTimeout('/api/jobs/' + encodeURIComponent(state.jobName) + '/rerun', opts)
                 .then(function(r) {
                     return r.text().then(function(text) {
                         var data = {};

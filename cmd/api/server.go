@@ -453,6 +453,7 @@ func rerunStatusInfo(specJSON string) gin.H {
 	return gin.H{
 		"env":      env,
 		"reserved": sortedReservedEnvNames(),
+		"publish":  isPublishJobName(spec.JobName),
 	}
 }
 
