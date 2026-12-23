@@ -365,23 +365,29 @@ func (s *Server) handleStatus(c *gin.Context) {
 	var projectId string
 	var jobKey string
 	var params *model.JobParams
+	var rerunInfo gin.H
 	if dbErr == nil {
 		projectId = dbJob.ProjectId
 		jobKey = dbJob.JobName
 		params = parseParams(dbJob.Params)
+		rerunInfo = rerunStatusInfo(dbJob.Spec)
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"jobName":    jobName,
 		"status":     k8sStatus,
 		"job":        job,
 		"pods":       pods,
 		"source":     "kubernetes",
 		"reportUrl":  reportUrl,
-		"rerunnable": dbErr == nil && dbJob.Spec != "",
+		"rerunnable": rerunInfo != nil,
 		"projectId":  projectId,
 		"jobKey":     jobKey,
 		"params":     params,
-	})
+	}
+	if rerunInfo != nil {
+		resp["rerun"] = rerunInfo
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // jobStatusFromDB renders a status response entirely from a DB row, in the same
@@ -407,20 +413,47 @@ func (s *Server) jobStatusFromDB(dbJob *internal.PipelineJob) gin.H {
 	if url, err := s.repo.GetJobReportUrl(dbJob.Name); err == nil {
 		reportUrl = url
 	}
-	return gin.H{
+	resp := gin.H{
 		"jobName":    dbJob.Name,
 		"status":     status,
 		"job":        gin.H{"metadata": gin.H{"name": dbJob.Name}},
 		"pods":       gin.H{"items": podItems},
 		"source":     "database",
 		"reportUrl":  reportUrl,
-		"rerunnable": dbJob.Spec != "",
+		"rerunnable": false,
 		"projectId":  dbJob.ProjectId,
 		"stuck":      !dbJob.Completed,
 		// Trigger context (ref/env) for the detail box. Empty on rows created
 		// before the column existed.
 		"jobKey": dbJob.JobName,
 		"params": parseParams(dbJob.Params),
+	}
+	rerunInfo := rerunStatusInfo(dbJob.Spec)
+	if rerunInfo != nil {
+		resp["rerunnable"] = true
+		resp["rerun"] = rerunInfo
+	}
+	return resp
+}
+
+// rerunStatusInfo builds the status response's "rerun" block: the baseline
+// environment and reserved variable names for the rerun editor, read from the
+// persisted spec (the source of truth for what a rerun would replay). Returns
+// nil when the row has no parseable spec, so the key is omitted and the row is
+// not rerunnable.
+func rerunStatusInfo(specJSON string) gin.H {
+	spec, ok := parseSpec(specJSON)
+	if !ok {
+		return nil
+	}
+	env := spec.QueryParams
+	if env == nil {
+		env = map[string]string{}
+	}
+	return gin.H{
+		"env":      env,
+		"reserved": sortedReservedEnvNames(),
+		"publish":  isPublishJobName(spec.JobName),
 	}
 }
 
@@ -597,6 +630,26 @@ func (s *Server) handleRerun(c *gin.Context) {
 		return
 	}
 
+	// Record the immediate parent for lineage; the original row is untouched.
+	spec.RerunFrom = jobName
+
+	// Optional per-rerun environment adjustments. With no body the original
+	// spec's query_params are replayed unchanged (legacy behaviour).
+	envReq, hasEnvBody, err := parseRerunEnvRequest(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	nextSpec, envDiff, err := prepareRerunSpec(spec, envReq, hasEnvBody)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// The new row's spec/params carry the effective environment, while the
+	// original row stays untouched. Rerunning the new row inherits these
+	// values; rerunning the original always starts from the original base.
+	spec = nextSpec
+
 	notify := parseNotify(dbJob.Notify)
 	jobManifest := s.launcherFromSpec(spec).CreateJob(s.config.Host)
 	createdName, skipped, err := s.launchJobWithConcurrency(dbJob.ProjectId, spec.JobName, spec.Parallel, jobManifest.Name, func(ctx context.Context) (string, error) {
@@ -617,6 +670,9 @@ func (s *Server) handleRerun(c *gin.Context) {
 	content := fmt.Sprintf("📂 项目: %s\n📋 任务: %s\n♻️ 重跑自: %s\n🔄 触发: %s\n🔗 查看: %s", spec.GitRepoUrl, createdName, jobName, spec.Trigger, statusUrl)
 	if spec.SourceUrl != "" {
 		content += fmt.Sprintf("\n📎 源码: %s", spec.SourceUrl)
+	}
+	if summary := rerunEnvSummary(envDiff); summary != "" {
+		content += fmt.Sprintf("\n🔧 环境变量调整: %s", summary)
 	}
 	s.sendJobNotifications(notify, title, content)
 
@@ -888,6 +944,7 @@ func paramsFromSpec(spec model.JobSpec) model.JobParams {
 		Trigger:   spec.Trigger,
 		SourceUrl: spec.SourceUrl,
 		Env:       spec.QueryParams,
+		RerunFrom: spec.RerunFrom,
 	}
 }
 
@@ -1147,14 +1204,14 @@ func marshalSpec(spec model.JobSpec) string {
 // parseSpec deserializes the rerun spec persisted on neutron_job. An empty or
 // invalid value yields ok=false.
 func parseSpec(s string) (model.JobSpec, bool) {
-	var spec model.JobSpec
 	if s == "" {
-		return spec, false
+		return model.JobSpec{}, false
 	}
-	if err := json.Unmarshal([]byte(s), &spec); err != nil {
-		return spec, false
+	var spec *model.JobSpec
+	if err := json.Unmarshal([]byte(s), &spec); err != nil || spec == nil {
+		return model.JobSpec{}, false
 	}
-	return spec, true
+	return *spec, true
 }
 
 // firstQueryValues flattens url.Values to a single value per key, matching the

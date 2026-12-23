@@ -54,6 +54,11 @@ type JobSpec struct {
 	CodeRef      string            `json:"code_ref,omitempty"`
 	SourceUrl    string            `json:"source_url,omitempty"`
 	QueryParams  map[string]string `json:"query_params,omitempty"` // webhook URL query params → pod env
+
+	// RerunFrom is the immediate parent job's generated K8s name for a rerun
+	// (empty for the original webhook-created run). Surfaced through JobParams
+	// so the status page can link back to the run this one was rerun from.
+	RerunFrom string `json:"rerun_from,omitempty"`
 }
 
 // JobParams is the trigger context of a run: which ref it ran against and which
@@ -69,6 +74,7 @@ type JobParams struct {
 	Trigger   string            `json:"trigger,omitempty"`    // PUSH / MR / TAG / API
 	SourceUrl string            `json:"source_url,omitempty"` // link to the branch, tag or MR on the code platform
 	Env       map[string]string `json:"env,omitempty"`        // injected env vars (webhook query params, or /api/trigger "env")
+	RerunFrom string            `json:"rerun_from,omitempty"` // parent job name when this run was created by a rerun
 }
 
 type Step struct {
