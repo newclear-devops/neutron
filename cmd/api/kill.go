@@ -49,7 +49,11 @@ func (s *Server) handleKill(c *gin.Context) {
 		return
 	}
 
-	if err := s.repo.UpdateJobStatus(jobName, status); err != nil {
+	// Conditional write: if a runner final report (or another closeout) lands
+	// while the Kubernetes Job is being deleted, that authoritative outcome is
+	// kept instead of being overwritten with a synthetic kill failure.
+	updated, err := s.repo.UpdateDerivedTerminalStatus(jobName, status)
+	if err != nil {
 		// The Job is already gone: the row now has no Kubernetes source of truth
 		// and will surface as "stuck" (outcome unknown) on the status page. That
 		// is the same degradation a TTL-cleaned never-reported job has, and it is
@@ -57,10 +61,14 @@ func (s *Server) handleKill(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if !updated {
+		c.JSON(http.StatusConflict, gin.H{"error": "job already recorded a final outcome; not overwriting"})
+		return
+	}
 	// The Pods went with the Job, so their cached phase would otherwise stay
 	// "Running" on the status page, which serves finished jobs from the DB.
 	for _, pod := range dbJob.Pods {
-		_ = s.repo.UpdatePodStatus(pod.PodUid, "Failed")
+		_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, "Failed")
 	}
 	_ = s.repo.MarkJobCompleted(jobName)
 	s.notifyJobCompleted(dbJob, true, status.Description)
@@ -111,6 +119,10 @@ func killStatus(dbJob *internal.PipelineJob, deleted bool) internal.JobStatus {
 	status.Succeeded = 0
 	status.Failed = 1
 	status.Final = true
+	// The kill result is a real terminal outcome: clear server-derived flags
+	// carried over from the previous status so the row is a clean final status.
+	status.Skipped = false
+	status.OutcomeUnknown = false
 	status.Description = killDescription(deleted)
 	return status
 }

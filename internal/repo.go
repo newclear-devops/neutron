@@ -234,23 +234,28 @@ func (r *Repository) ListUncompletedJobKey(ctx context.Context, projectID, jobKe
 	return jobs, err
 }
 
-// The status column stores a JSON JobStatus. Go marshals the boolean flags as
-// `"final":true` and `"outcome_unknown":true`; any literal occurrence inside
-// Description is JSON-escaped (`\"final\":true`), so these LIKE patterns cannot
-// match description text. They mirror the status-JSON LIKE clauses below.
+// The status column stores a JSON JobStatus. Go marshals boolean flags as
+// `"final":true`, `"skipped":true`, `"outcome_unknown":true`; any literal
+// occurrence inside Description is JSON-escaped (`\"final\":true`), so these
+// LIKE patterns cannot match description text.
 const (
 	FinalStatusClause          = `%"final":true%`
+	SkippedStatusClause        = `%"skipped":true%`
 	OutcomeUnknownStatusClause = `%"outcome_unknown":true%`
+	ActiveZeroStatusClause     = `%"active":0%`
 )
 
-// hasFinalStatus / hasOutcomeUnknown / hasOutcomeFlag are the Go counterparts
-// of the SQL LIKE clauses, used by the *WriteAllowed helpers and their tests.
-func hasFinalStatus(status string) bool {
-	return strings.Contains(status, `"final":true`)
-}
-
-func hasOutcomeUnknown(status string) bool {
-	return strings.Contains(status, `"outcome_unknown":true`)
+// IsValidFinalStatus is the single canonical definition of a job-level terminal
+// outcome shared by Go-side checks and mirrored by validFinalWhereArgs:
+// final:true, active:0, exactly one of (succeeded:1, failed:0) or
+// (succeeded:0, failed:1), and neither skipped nor outcome_unknown. All writers
+// (runner final report, kill, reconciler, concurrency guard) conform to it.
+func IsValidFinalStatus(status JobStatus) bool {
+	if !status.Final || status.Skipped || status.OutcomeUnknown || status.Active != 0 {
+		return false
+	}
+	return (status.Succeeded == 1 && status.Failed == 0) ||
+		(status.Succeeded == 0 && status.Failed == 1)
 }
 
 // flagLikePatterns returns anchored LIKE patterns for `"flag":1`, so a
@@ -259,27 +264,26 @@ func flagLikePatterns(flag string) [2]string {
 	return [2]string{`%"` + flag + `":1,%`, `%"` + flag + `":1}%`}
 }
 
-func hasOutcomeFlag(status, flag string) bool {
-	patterns := flagLikePatterns(flag)
-	return strings.Contains(status, strings.Trim(patterns[0], "%")) ||
-		strings.Contains(status, strings.Trim(patterns[1], "%"))
-}
-
 // validFinalWhereArgs builds the SQL predicate (and its args) matching a
-// persisted status that carries both final:true and a real succeeded/failed
-// outcome. A malformed "final":true with no outcome (e.g. from an old client)
-// does not match and must stay recoverable.
+// persisted status that satisfies IsValidFinalStatus: final:true, active:0
+// (present because every persisted status is a marshaled JobStatus), no
+// skipped/outcome_unknown flag, and an anchored 1 on exactly one of
+// succeeded/failed. A malformed "final":true without a valid outcome (e.g.
+// from an old client) does not match and must stay recoverable.
 func validFinalWhereArgs() (string, []interface{}) {
 	s := flagLikePatterns("succeeded")
 	f := flagLikePatterns("failed")
-	return "(COALESCE(status, '') LIKE ? AND (" +
-			"COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ? OR " +
-			"COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?))",
-		[]interface{}{FinalStatusClause, s[0], s[1], f[0], f[1]}
-}
-
-func isPersistedFinalStatus(status string) bool {
-	return hasFinalStatus(status) && (hasOutcomeFlag(status, "succeeded") || hasOutcomeFlag(status, "failed"))
+	return "(COALESCE(status, '') LIKE ? AND COALESCE(status, '') LIKE ? AND " +
+			"COALESCE(status, '') NOT LIKE ? AND COALESCE(status, '') NOT LIKE ? AND " +
+			"(" +
+			"(COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND NOT (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) OR " +
+			"(COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND NOT (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?)" +
+			"))",
+		[]interface{}{
+			FinalStatusClause, ActiveZeroStatusClause, SkippedStatusClause, OutcomeUnknownStatusClause,
+			s[0], s[1], f[0], f[1],
+			f[0], f[1], s[0], s[1],
+		}
 }
 
 // ConditionalStatusWhere is the predicate for non-authoritative status writes
@@ -294,15 +298,21 @@ func ConditionalStatusWhere(jobName string) (string, []interface{}) {
 }
 
 // StatusWriteAllowed evaluates ConditionalStatusWhere against a persisted
-// status value, for tests that assert the interleaving of concurrent writers.
+// status value by decoding it through the canonical contract, for tests that
+// assert the interleaving of concurrent writers.
 func StatusWriteAllowed(current string) bool {
-	return !hasOutcomeUnknown(current) && !isPersistedFinalStatus(current)
+	var status JobStatus
+	if err := json.Unmarshal([]byte(current), &status); err != nil {
+		return true // corrupted JSON matches none of the SQL protection clauses
+	}
+	return !status.OutcomeUnknown && !IsValidFinalStatus(status)
 }
 
 // DerivedTerminalStatusWhere is the predicate for terminal outcomes derived
 // from K8s. It refuses to overwrite a valid final outcome (runner report or a
 // previous derived outcome), but can recover an active row, an Unknown row,
-// or a malformed "final":true row without a real outcome.
+// a malformed "final":true row without a real outcome, or a dirty row carrying
+// both active:1 and a success/failure flag.
 func DerivedTerminalStatusWhere(jobName string) (string, []interface{}) {
 	validFinal, finalArgs := validFinalWhereArgs()
 	args := make([]interface{}, 0, 1+len(finalArgs))
@@ -312,9 +322,13 @@ func DerivedTerminalStatusWhere(jobName string) (string, []interface{}) {
 }
 
 // DerivedTerminalWriteAllowed evaluates DerivedTerminalStatusWhere against a
-// persisted status value.
+// persisted status value through the canonical contract.
 func DerivedTerminalWriteAllowed(current string) bool {
-	return !isPersistedFinalStatus(current)
+	var status JobStatus
+	if err := json.Unmarshal([]byte(current), &status); err != nil {
+		return true
+	}
+	return !IsValidFinalStatus(status)
 }
 
 // UpdateJobStatusIfNotFinal writes a status only when neither a valid final
@@ -521,6 +535,8 @@ func statusSearchClause(word string) (string, bool) {
 			`(status NOT LIKE '%"active":1%' AND status NOT LIKE '%"succeeded":1%' AND status NOT LIKE '%"failed":1%' AND status NOT LIKE '%"skipped":true%' AND status NOT LIKE '%"outcome_unknown":true%'))`, true
 	case "skipped", "skip":
 		return `status LIKE '%"skipped":true%'`, true
+	case "unknown":
+		return `status LIKE '%"outcome_unknown":true%'`, true
 	}
 	return "", false
 }
@@ -579,18 +595,19 @@ func (r *Repository) ListStuckCompletedJobs(days int) ([]PipelineJob, error) {
 	}
 	stuck := make([]PipelineJob, 0, len(jobs))
 	for _, j := range jobs {
-		if needsHeal(j.Status, j.Pods) {
+		if NeedsHeal(j.Status, j.Pods) {
 			stuck = append(stuck, j)
 		}
 	}
 	return stuck, nil
 }
 
-// needsHeal reports whether a completed job still needs the reconciler's heal
+// NeedsHeal reports whether a completed job still needs the reconciler's heal
 // pass. Two shapes qualify:
 //
-//  1. The status has no terminal outcome (isStuckJobStatus) — the runner never
-//     reported a final status, so the outcome must be derived from the K8s Job.
+//  1. The status has no clean valid terminal outcome (isStuckJobStatus) — the
+//     runner never reported a final status, or a dirty row still carries
+//     active:1 — so the outcome must be derived from the K8s Job or normalized.
 //  2. The status is terminal but a pod phase is not — the runner's final-report
 //     goroutine polls the K8s pod for only ~10s and can give up before the pod
 //     reaches a terminal phase; once the job is marked completed the status
@@ -600,7 +617,7 @@ func (r *Repository) ListStuckCompletedJobs(days int) ([]PipelineJob, error) {
 // Rows already converged to OutcomeUnknown are not re-healed for their status,
 // but their pods are still checked: an interrupted pod-phase write must be
 // retried on a later tick until every cached phase is converged.
-func needsHeal(statusJSON string, pods []PipelinePod) bool {
+func NeedsHeal(statusJSON string, pods []PipelinePod) bool {
 	if isStuckJobStatus(statusJSON) {
 		return true
 	}
@@ -641,12 +658,13 @@ func IsOutcomeUnknownStatus(statusJSON string) bool {
 }
 
 // isStuckJobStatus reports whether a persisted status value represents a job
-// that has no terminal outcome — and is therefore a candidate for the
-// reconciler to heal from the K8s Job. Both an empty status (the runner never
+// that needs the reconciler's heal pass. Both an empty status (the runner never
 // reported anything, e.g. checkout conflict / image pull failure) and a parsed
-// status with no succeeded/failed flag count as stuck. Skipped runs and rows
-// already converged to OutcomeUnknown are not stuck. Corrupted non-empty JSON
-// is not treated as stuck: its outcome is unknowable and not clearly a
+// status with no succeeded/failed flag count as stuck. A dirty row carrying both
+// active:1 and a success/failure flag also needs healing so the active flag can
+// be cleared — otherwise the UI keeps showing it as Running. Skipped runs and
+// rows already converged to OutcomeUnknown are not stuck. Corrupted non-empty
+// JSON is not treated as stuck: its outcome is unknowable and not clearly a
 // "running" state.
 func isStuckJobStatus(statusJSON string) bool {
 	if statusJSON == "" {
@@ -656,7 +674,8 @@ func isStuckJobStatus(statusJSON string) bool {
 	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
 		return false
 	}
-	return !status.Skipped && !status.OutcomeUnknown && status.Succeeded == 0 && status.Failed == 0
+	return !status.Skipped && !status.OutcomeUnknown &&
+		(status.Active > 0 || (status.Succeeded == 0 && status.Failed == 0))
 }
 
 // GetJobProjectId returns only the project_id for a job by name, avoiding the

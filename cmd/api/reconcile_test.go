@@ -526,6 +526,352 @@ func TestInterleavedStatusWritesKeepsTerminalOutcome(t *testing.T) {
 	}
 }
 
+// TestIncomingReportThroughProductionBranch routes reports through the same
+// persistIncomingReport helper handleReport uses, with writers that apply the
+// production write predicates. It verifies a late runner final overwrites a
+// K8s-derived outcome without a duplicate notification and that a later step
+// report cannot roll the final status back.
+func TestIncomingReportThroughProductionBranch(t *testing.T) {
+	var stored string
+	applyReport := func(status internal.JobStatus) (incomingReportPlan, error) {
+		var existing internal.JobStatus
+		existingErr := errors.New("no existing row")
+		if stored != "" {
+			existingErr = json.Unmarshal([]byte(stored), &existing)
+		}
+		return persistIncomingReport(status, existing, existingErr,
+			func(st internal.JobStatus) error {
+				stored = mustMarshalStatus(t, st)
+				return nil
+			},
+			func(st internal.JobStatus) error {
+				if !internal.StatusWriteAllowed(stored) {
+					return errors.New("conditional update matched no row")
+				}
+				stored = mustMarshalStatus(t, st)
+				return nil
+			})
+	}
+
+	derived := statusFromK8sJob(&batchv1.Job{Status: batchv1.JobStatus{
+		Failed: 1,
+		Conditions: []batchv1.JobCondition{{
+			Type:               batchv1.JobFailed,
+			Status:             v1.ConditionTrue,
+			Reason:             "BackoffLimitExceeded",
+			LastTransitionTime: metav1.Time{Time: time.Now().Truncate(time.Second)},
+		}},
+	}})
+	plan, err := applyReport(derived)
+	if err != nil || !plan.authoritative || !plan.notify {
+		t.Fatalf("first derived final: plan=%+v err=%v, want authoritative+notify", plan, err)
+	}
+
+	// A late runner final must still overwrite the derived failure, but it must
+	// not trigger a second completion notification.
+	runnerFinal := internal.JobStatus{Final: true, Succeeded: 1, Description: "runner final"}
+	plan, err = applyReport(runnerFinal)
+	if err != nil || !plan.authoritative || plan.notify {
+		t.Fatalf("late runner final: plan=%+v err=%v, want authoritative overwrite without notify", plan, err)
+	}
+	if stored != mustMarshalStatus(t, runnerFinal) {
+		t.Fatalf("stored = %s, want runner final %s", stored, mustMarshalStatus(t, runnerFinal))
+	}
+
+	// A later per-step report is rejected by the conditional guard.
+	plan, err = applyReport(internal.JobStatus{Succeeded: 1, Description: "late step"})
+	if err == nil || plan.authoritative {
+		t.Fatalf("late per-step report: plan=%+v err=%v, want conditional CAS miss", plan, err)
+	}
+	if stored != mustMarshalStatus(t, runnerFinal) {
+		t.Fatalf("stored after rejected step = %s, want %s", stored, mustMarshalStatus(t, runnerFinal))
+	}
+}
+
+func TestValidateIncomingReport(t *testing.T) {
+	t.Run("valid finals accepted", func(t *testing.T) {
+		for _, st := range []internal.JobStatus{
+			{Final: true, Succeeded: 1},
+			{Final: true, Failed: 1},
+		} {
+			s := st
+			if err := validateIncomingReport(&s); err != nil {
+				t.Errorf("validateIncomingReport(%+v) = %v, want nil", st, err)
+			}
+		}
+	})
+
+	t.Run("malformed final combinations rejected", func(t *testing.T) {
+		for name, st := range map[string]internal.JobStatus{
+			"no outcome":          {Final: true},
+			"active with outcome": {Final: true, Active: 1, Succeeded: 1},
+			"succeeded out of range": {Final: true, Succeeded: 2},
+			"negative succeeded":  {Final: true, Succeeded: -1},
+			"negative failed":     {Final: true, Failed: -1},
+			"both outcomes":       {Final: true, Succeeded: 1, Failed: 1},
+			"negative active":     {Active: -1},
+		} {
+			s := st
+			if err := validateIncomingReport(&s); err == nil {
+				t.Errorf("%s: validateIncomingReport(%+v) = nil, want error", name, st)
+			}
+		}
+	})
+
+	t.Run("server-derived flags stripped", func(t *testing.T) {
+		s := internal.JobStatus{Final: true, Succeeded: 1, Skipped: true, OutcomeUnknown: true}
+		if err := validateIncomingReport(&s); err != nil {
+			t.Fatalf("valid final with forged flags rejected: %v", err)
+		}
+		if s.Skipped || s.OutcomeUnknown {
+			t.Errorf("server-derived flags not cleared: %+v", s)
+		}
+	})
+}
+
+func TestPersistIncomingReport(t *testing.T) {
+	validFinal := internal.JobStatus{Final: true, Failed: 1}
+	active := internal.JobStatus{Active: 1}
+	step := internal.JobStatus{Succeeded: 1}
+
+	t.Run("first final is authoritative and notifies", func(t *testing.T) {
+		authCalled, condCalled := false, false
+		plan, err := persistIncomingReport(validFinal, active, nil,
+			func(internal.JobStatus) error { authCalled = true; return nil },
+			func(internal.JobStatus) error { condCalled = true; return nil })
+		if err != nil || !plan.authoritative || !plan.notify || !authCalled || condCalled {
+			t.Fatalf("plan=%+v err=%v auth=%v cond=%v, want authoritative+notify via authoritative write", plan, err, authCalled, condCalled)
+		}
+	})
+
+	t.Run("duplicate final overwrites but does not notify", func(t *testing.T) {
+		existing := internal.JobStatus{Final: true, Succeeded: 1}
+		authCalled := false
+		plan, err := persistIncomingReport(validFinal, existing, nil,
+			func(internal.JobStatus) error { authCalled = true; return nil },
+			func(internal.JobStatus) error { t.Fatal("final must not use conditional write"); return nil })
+		if err != nil || !plan.authoritative || plan.notify || !authCalled {
+			t.Fatalf("plan=%+v err=%v auth=%v, want authoritative overwrite without notify", plan, err, authCalled)
+		}
+	})
+
+	t.Run("read error keeps first-final notification", func(t *testing.T) {
+		plan, err := persistIncomingReport(validFinal, internal.JobStatus{}, errors.New("db read failed"),
+			func(internal.JobStatus) error { return nil },
+			func(internal.JobStatus) error { return nil })
+		if err != nil || !plan.authoritative || !plan.notify {
+			t.Fatalf("plan=%+v err=%v, want notify when previous status unknown", plan, err)
+		}
+	})
+
+	t.Run("per-step report writes conditionally and never notifies", func(t *testing.T) {
+		authCalled, condCalled := false, false
+		plan, err := persistIncomingReport(step, internal.JobStatus{}, nil,
+			func(internal.JobStatus) error { authCalled = true; return nil },
+			func(internal.JobStatus) error { condCalled = true; return nil })
+		if err != nil || plan.authoritative || plan.notify || authCalled || !condCalled {
+			t.Fatalf("plan=%+v err=%v auth=%v cond=%v, want conditional-only write", plan, err, authCalled, condCalled)
+		}
+	})
+}
+
+func TestPersistedOutcome(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     string
+		wantFailed bool
+		wantOK     bool
+	}{
+		{"valid success", mustMarshalStatus(t, internal.JobStatus{Final: true, Succeeded: 1}), false, true},
+		{"valid failure", mustMarshalStatus(t, internal.JobStatus{Final: true, Failed: 1}), true, true},
+		{"non-final success ignored", mustMarshalStatus(t, internal.JobStatus{Succeeded: 1}), false, false},
+		{"dirty active status ignored", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1}), false, false},
+		{"corrupted json", `{not-json`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failed, ok := persistedOutcome(tc.status)
+			if ok != tc.wantOK || (ok && failed != tc.wantFailed) {
+				t.Errorf("persistedOutcome(%q) = (%v, %v), want (%v, %v)", tc.status, failed, ok, tc.wantFailed, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestNormalizedTerminalStatus(t *testing.T) {
+	clean := mustMarshalStatus(t, internal.JobStatus{Final: true, Succeeded: 1})
+	if _, need := normalizedTerminalStatus(clean, false); need {
+		t.Error("clean valid final must not be rewritten")
+	}
+
+	dirty := mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1, Description: "step ok"})
+	got, need := normalizedTerminalStatus(dirty, false)
+	if !need {
+		t.Fatal("dirty active status must be normalized")
+	}
+	if !internal.IsValidFinalStatus(got) || got.Active != 0 || got.Succeeded != 1 || got.Failed != 0 || got.Description != "step ok" {
+		t.Errorf("normalized status = %+v, want clean final success preserving description", got)
+	}
+
+	active := mustMarshalStatus(t, internal.JobStatus{Active: 1})
+	got, need = normalizedTerminalStatus(active, true)
+	if !need || !internal.IsValidFinalStatus(got) || got.Failed != 1 || got.Succeeded != 0 {
+		t.Errorf("normalized(active, failed) = %+v need=%v, want clean final failure", got, need)
+	}
+
+	if _, need := normalizedTerminalStatus(`{not-json`, false); need {
+		t.Error("corrupted status must not be written as normalized")
+	}
+}
+
+func TestHealStuckCompletedJob(t *testing.T) {
+	const name = "neutron-orderservice-build-260917000000-aaaa"
+	terminalFailedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "pipeline"},
+		Status: batchv1.JobStatus{
+			Failed: 1,
+			Conditions: []batchv1.JobCondition{{
+				Type:               batchv1.JobFailed,
+				Status:             v1.ConditionTrue,
+				Reason:             "BackoffLimitExceeded",
+				LastTransitionTime: metav1.Time{Time: time.Now().Truncate(time.Second)},
+			}},
+		},
+	}
+	runningPod := []internal.PipelinePod{{PodUid: "uid-1", PodName: "pod-1", Phase: "Running"}}
+
+	t.Run("write error defers pod updates and retries next tick", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Succeeded: 1}),
+			Pods:   runningPod,
+		}
+		// The row is selected by the heal pass because its pod is not terminal.
+		if !internal.NeedsHeal(job.Status, job.Pods) {
+			t.Fatal("fixture must be selected by needsHeal")
+		}
+		var podUpdates []string
+		writeErr := errors.New("database temporarily unavailable")
+		deps := healDeps{
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { return false, writeErr },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { t.Fatal("unexpected normalized write"); return false, nil },
+			getJob:          func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			updatePod:       func(uid, phase string) error { podUpdates = append(podUpdates, uid+"="+phase); return nil },
+			markUnknown:     func(*internal.PipelineJob) { t.Fatal("unexpected unknown write") },
+		}
+		healStuckCompletedJob(job, healJobLookup{job: terminalFailedJob}, deps)
+		if len(podUpdates) != 0 {
+			t.Fatalf("pod updates after failed job write = %v, want none (retry next tick)", podUpdates)
+		}
+
+		// Next tick: DB recovered; the same row is still selected and healed.
+		if !internal.NeedsHeal(job.Status, job.Pods) {
+			t.Fatal("row must still be selected for retry")
+		}
+		deps.updateTerminal = func(string, *batchv1.Job, bool) (bool, error) { return true, nil }
+		healStuckCompletedJob(job, healJobLookup{job: terminalFailedJob}, deps)
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Failed" {
+			t.Fatalf("pod updates after retry = %v, want uid-1=Failed", podUpdates)
+		}
+	})
+
+	t.Run("CAS miss follows persisted final outcome", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Active: 1}),
+			Pods:   runningPod,
+		}
+		freshJob := &internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Final: true, Succeeded: 1}),
+			Pods:   []internal.PipelinePod{{PodUid: "uid-1", PodName: "pod-1", Phase: "Pending"}},
+		}
+		var podUpdates []string
+		deps := healDeps{
+			// K8s says Failed, but a runner final (Succeeded) landed concurrently.
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { return false, nil },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { t.Fatal("unexpected normalized write"); return false, nil },
+			getJob:          func(string) (*internal.PipelineJob, error) { return freshJob, nil },
+			updatePod:       func(uid, phase string) error { podUpdates = append(podUpdates, uid+"="+phase); return nil },
+			markUnknown:     func(*internal.PipelineJob) { t.Fatal("unexpected unknown write") },
+		}
+		healStuckCompletedJob(job, healJobLookup{job: terminalFailedJob}, deps)
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Succeeded" {
+			t.Fatalf("pod updates after CAS miss = %v, want uid-1=Succeeded (persisted outcome, not stale K8s failure)", podUpdates)
+		}
+	})
+
+	t.Run("K8s gone normalizes dirty active row and converges pods", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1, Description: "step ok"}),
+			Pods:   runningPod,
+		}
+		if !internal.NeedsHeal(job.Status, job.Pods) {
+			t.Fatal("dirty active row must be selected by needsHeal")
+		}
+		var written []internal.JobStatus
+		var podUpdates []string
+		deps := healDeps{
+			updateTerminal: func(string, *batchv1.Job, bool) (bool, error) { t.Fatal("unexpected K8s terminal write"); return false, nil },
+			writeNormalized: func(_ string, st internal.JobStatus) (bool, error) {
+				written = append(written, st)
+				return true, nil
+			},
+			getJob:      func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			updatePod:   func(uid, phase string) error { podUpdates = append(podUpdates, uid+"="+phase); return nil },
+			markUnknown: func(*internal.PipelineJob) { t.Fatal("unexpected unknown write") },
+		}
+		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
+		if len(written) != 1 || !internal.IsValidFinalStatus(written[0]) || written[0].Active != 0 || written[0].Succeeded != 1 {
+			t.Fatalf("normalized writes = %+v, want one clean final success", written)
+		}
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Succeeded" {
+			t.Fatalf("pod updates = %v, want uid-1=Succeeded", podUpdates)
+		}
+	})
+
+	t.Run("K8s gone normalization error skips pod updates", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1}),
+			Pods:   runningPod,
+		}
+		var podUpdates []string
+		deps := healDeps{
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { t.Fatal("unexpected K8s write"); return false, nil },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { return false, errors.New("db down") },
+			getJob:          func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			updatePod:       func(uid, phase string) error { podUpdates = append(podUpdates, uid+"="+phase); return nil },
+			markUnknown:     func(*internal.PipelineJob) { t.Fatal("unexpected unknown write") },
+		}
+		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
+		if len(podUpdates) != 0 {
+			t.Fatalf("pod updates = %v, want none when job write failed", podUpdates)
+		}
+	})
+
+	t.Run("K8s gone clean final converges pods without rewrite", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Final: true, Failed: 1}),
+			Pods:   runningPod,
+		}
+		var podUpdates []string
+		deps := healDeps{
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { t.Fatal("unexpected K8s write"); return false, nil },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { t.Fatal("clean final must not be rewritten"); return false, nil },
+			getJob:          func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			updatePod:       func(uid, phase string) error { podUpdates = append(podUpdates, uid+"="+phase); return nil },
+			markUnknown:     func(*internal.PipelineJob) { t.Fatal("unexpected unknown write") },
+		}
+		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Failed" {
+			t.Fatalf("pod updates = %v, want uid-1=Failed", podUpdates)
+		}
+	})
+}
+
 func TestTerminalWriteDecision(t *testing.T) {
 	validFinal := internal.JobStatus{Failed: 1, Final: true}
 	active := internal.JobStatus{Active: 1}

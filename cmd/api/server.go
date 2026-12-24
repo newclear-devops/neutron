@@ -296,15 +296,18 @@ func (s *Server) handleStatus(c *gin.Context) {
 	terminal := hasJobTerminalTime(job)
 	// A valid final outcome (runner report or reconciler) is authoritative for
 	// the response and must not be replaced by a stale K8s read.
+	hasFinal := false
 	if existing, err := s.repo.GetJobStatus(jobName); err == nil && isFinalReport(existing) {
 		k8sStatus = existing
+		hasFinal = true
 	}
-	// Only active rows get their status cached here. A terminal K8s Job is left
-	// for the reconciler to close out after the final-report grace window:
-	// writing a final status without notifying would make the reconciler's CAS
-	// miss and permanently suppress the completion notification. The response
-	// still carries the live K8s-derived status.
-	if !terminal {
+	// Only active rows with no recorded final outcome get their status cached
+	// here. A terminal K8s Job is left for the reconciler to close out after the
+	// final-report grace window: writing a final status without notifying would
+	// make the reconciler's CAS miss and permanently suppress the completion
+	// notification. An already-final row also skips the write, since the CAS
+	// would reject it anyway. The response still carries the live status.
+	if !terminal && !hasFinal {
 		if _, err := s.repo.UpdateJobStatusIfNotFinal(jobName, k8sStatus); err != nil {
 			log.Printf("status %s: failed to persist status: %v", jobName, err)
 		}
@@ -430,24 +433,56 @@ func rerunStatusInfo(specJSON string) gin.H {
 	}
 }
 
-// isFinalReport reports whether a status payload carries the job-level terminal
-// flag with a terminal outcome. Only such reports trigger the completion
-// notification and MarkJobCompleted; per-step reports (which also carry
-// succeeded/failed) must not.
+// isFinalReport reports whether a status payload carries a valid job-level
+// terminal outcome. It delegates to the canonical contract so Go-side checks
+// and the SQL CAS predicates cannot drift. Only such reports trigger the
+// completion notification and MarkJobCompleted; per-step reports (which also
+// carry succeeded/failed) must not.
 func isFinalReport(status internal.JobStatus) bool {
-	return status.Final && (status.Succeeded > 0 || status.Failed > 0)
+	return internal.IsValidFinalStatus(status)
 }
 
-// validateIncomingReport rejects malformed final reports (final:true without a
-// succeeded/failed outcome) that would otherwise persist a "final":true row with
-// no outcome and lock out later real results via the conditional UPDATE. It
-// also strips outcome_unknown, which is server-derived by the reconciler only.
+// validateIncomingReport enforces the final-status contract at the API
+// boundary: counters must not be negative, final reports must be active=0 with
+// exactly one of succeeded=1 / failed=1, and server-derived flags
+// (outcome_unknown, skipped) are stripped from client payloads. Rejecting
+// malformed final reports keeps persisted rows compatible with the SQL CAS
+// predicates, which protect only statuses satisfying IsValidFinalStatus.
 func validateIncomingReport(status *internal.JobStatus) error {
-	if status.Final && status.Succeeded == 0 && status.Failed == 0 {
-		return errors.New("final report must include succeeded or failed")
+	if status.Active < 0 || status.Succeeded < 0 || status.Failed < 0 {
+		return errors.New("status counters must not be negative")
 	}
 	status.OutcomeUnknown = false
+	status.Skipped = false
+	if status.Final && !internal.IsValidFinalStatus(*status) {
+		return errors.New("final report must have active=0 and exactly one of succeeded=1 or failed=1")
+	}
 	return nil
+}
+
+// incomingReportPlan describes how a validated report is persisted and whether
+// it may trigger completion notification and pod polling.
+type incomingReportPlan struct {
+	authoritative bool // final report: unconditional UpdateJobStatus
+	notify        bool // first final outcome: notify and start pod polling
+}
+
+// persistIncomingReport routes one validated report to the right write path and
+// returns its plan. Final reports are authoritative and overwrite an existing
+// K8s-derived outcome; they notify only when the row did not already hold a
+// valid final outcome (runner retry or reconciler closeout). Per-step reports
+// write conditionally so they cannot roll back a terminal outcome.
+func persistIncomingReport(status internal.JobStatus, existing internal.JobStatus, existingErr error,
+	writeAuthoritative func(internal.JobStatus) error,
+	writeConditional func(internal.JobStatus) error) (incomingReportPlan, error) {
+	if isFinalReport(status) {
+		plan := incomingReportPlan{
+			authoritative: true,
+			notify:        existingErr != nil || !isFinalReport(existing),
+		}
+		return plan, writeAuthoritative(status)
+	}
+	return incomingReportPlan{}, writeConditional(status)
 }
 
 // statusFromK8sJob derives the JobStatus to show/persist from a K8s Job read.
@@ -483,11 +518,13 @@ func (s *Server) handleReport(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// Load the previous status once: it supplies SourceUrl for reports that
+	// omit it and lets the final-report path detect a duplicate final outcome
+	// (runner retry or a reconciler-derived outcome) so it does not notify twice.
+	oldStatus, oldErr := s.repo.GetJobStatus(jobName)
 	// Preserve existing SourceUrl from DB if not provided in report (runners don't send it)
-	if status.SourceUrl == "" {
-		if oldStatus, err := s.repo.GetJobStatus(jobName); err == nil {
-			status.SourceUrl = oldStatus.SourceUrl
-		}
+	if status.SourceUrl == "" && oldErr == nil {
+		status.SourceUrl = oldStatus.SourceUrl
 	}
 	// Fallback: load SourceUrl from K8s Job annotations if still empty
 	if status.SourceUrl == "" {
@@ -500,12 +537,12 @@ func (s *Server) handleReport(c *gin.Context) {
 	// Per-step reports must not overwrite a final terminal outcome (runner
 	// final report, kill, or reconciler); the final report itself writes
 	// unconditionally because it is authoritative.
-	var statusErr error
-	if isFinalReport(status) {
-		statusErr = s.repo.UpdateJobStatus(jobName, status)
-	} else {
-		_, statusErr = s.repo.UpdateJobStatusIfNotFinal(jobName, status)
-	}
+	plan, statusErr := persistIncomingReport(status, oldStatus, oldErr,
+		func(st internal.JobStatus) error { return s.repo.UpdateJobStatus(jobName, st) },
+		func(st internal.JobStatus) error {
+			_, err := s.repo.UpdateJobStatusIfNotFinal(jobName, st)
+			return err
+		})
 	if statusErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": statusErr.Error()})
 		return
@@ -524,44 +561,54 @@ func (s *Server) handleReport(c *gin.Context) {
 	// after the last step) marks the job completed and triggers the completion
 	// notification. Per-step reports no longer trigger either — previously
 	// every step's terminal status was mistaken for job completion.
-	if isFinalReport(status) {
+	if plan.authoritative {
 		failed := status.Failed > 0
-		if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
-			s.notifyJobCompleted(dbJob, failed, status.Description)
+		// A completion notification is only sent for the first final outcome.
+		// A late runner final report still overwrites a derived status (so the
+		// runner's outcome and description win), but when the row already had a
+		// final outcome — a runner retry or reconciler closeout — it must not
+		// notify again or start a second pod-polling goroutine.
+		if !plan.notify {
+			log.Printf("notify: job %s already had a final outcome, skipping duplicate completion notification", jobName)
+			_ = s.repo.MarkJobCompleted(jobName)
 		} else {
-			log.Printf("notify: job %s not found, skipping completion notification: %v", jobName, err)
-		}
-		finalPhase := "Succeeded"
-		if failed {
-			finalPhase = "Failed"
-		}
-		go func() {
-			// Retry until pod reaches terminal phase or is gone
-			for i := 0; i < 5; i++ {
-				time.Sleep(2 * time.Second)
-				if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
-					allSynced := true
-					for _, pod := range dbJob.Pods {
-						k8sPod, err := s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), pod.PodName, metav1.GetOptions{})
-						if err != nil {
-							// Pod gone — use runner's reported phase
-							_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, finalPhase)
-							continue
+			if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
+				s.notifyJobCompleted(dbJob, failed, status.Description)
+			} else {
+				log.Printf("notify: job %s not found, skipping completion notification: %v", jobName, err)
+			}
+			finalPhase := "Succeeded"
+			if failed {
+				finalPhase = "Failed"
+			}
+			go func() {
+				// Retry until pod reaches terminal phase or is gone
+				for i := 0; i < 5; i++ {
+					time.Sleep(2 * time.Second)
+					if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
+						allSynced := true
+						for _, pod := range dbJob.Pods {
+							k8sPod, err := s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), pod.PodName, metav1.GetOptions{})
+							if err != nil {
+								// Pod gone — use runner's reported phase
+								_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, finalPhase)
+								continue
+							}
+							phase := string(k8sPod.Status.Phase)
+							if phase == "Succeeded" || phase == "Failed" {
+								_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, phase)
+							} else {
+								allSynced = false
+							}
 						}
-						phase := string(k8sPod.Status.Phase)
-						if phase == "Succeeded" || phase == "Failed" {
-							_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, phase)
-						} else {
-							allSynced = false
+						if allSynced {
+							break
 						}
-					}
-					if allSynced {
-						break
 					}
 				}
-			}
-			_ = s.repo.MarkJobCompleted(jobName)
-		}()
+				_ = s.repo.MarkJobCompleted(jobName)
+			}()
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

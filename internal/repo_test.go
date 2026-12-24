@@ -26,11 +26,43 @@ func TestIsStuckJobStatus(t *testing.T) {
 		{"skipped status is not stuck", skipped, false},
 		{"outcome-unknown status is not stuck", unknown, false},
 		{"corrupted non-empty json is not stuck", `{not-json`, false},
+		{"dirty active plus succeeded needs heal", mustJSON(t, JobStatus{Active: 1, Succeeded: 1}), true},
+		{"dirty active plus failed needs heal", mustJSON(t, JobStatus{Active: 1, Failed: 1, Final: true}), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isStuckJobStatus(tc.input); got != tc.want {
 				t.Errorf("isStuckJobStatus(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+// IsValidFinalStatus is the canonical contract shared by validateIncomingReport,
+// isFinalReport, the conditional write helpers and (mirrored by) the SQL
+// predicates.
+func TestIsValidFinalStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		status JobStatus
+		want   bool
+	}{
+		{"canonical success", JobStatus{Final: true, Active: 0, Succeeded: 1}, true},
+		{"canonical failure", JobStatus{Final: true, Active: 0, Failed: 1}, true},
+		{"running", JobStatus{Active: 1}, false},
+		{"per-step success without final", JobStatus{Succeeded: 1}, false},
+		{"final with active", JobStatus{Final: true, Active: 1, Succeeded: 1}, false},
+		{"final with succeeded out of range", JobStatus{Final: true, Succeeded: 2}, false},
+		{"final with negative success", JobStatus{Final: true, Succeeded: -1}, false},
+		{"final with both outcomes", JobStatus{Final: true, Succeeded: 1, Failed: 1}, false},
+		{"final without outcome", JobStatus{Final: true}, false},
+		{"final skipped", JobStatus{Final: true, Succeeded: 1, Skipped: true}, false},
+		{"final outcome unknown", JobStatus{Final: true, Failed: 1, OutcomeUnknown: true}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsValidFinalStatus(tc.status); got != tc.want {
+				t.Errorf("IsValidFinalStatus(%+v) = %v, want %v", tc.status, got, tc.want)
 			}
 		})
 	}
@@ -81,6 +113,13 @@ func TestConditionalStatusWhere(t *testing.T) {
 		{"outcome unknown status", mustJSON(t, JobStatus{OutcomeUnknown: true}), false, true},
 		{"malformed final without outcome", mustJSON(t, JobStatus{Final: true, Active: 1}), true, true},
 		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), true, true},
+		// Anything that does not satisfy the canonical contract is recoverable.
+		{"dirty active plus final success", mustJSON(t, JobStatus{Active: 1, Succeeded: 1, Final: true}), true, true},
+		{"final with out-of-range success", mustJSON(t, JobStatus{Final: true, Succeeded: 2}), true, true},
+		{"final with both outcomes", mustJSON(t, JobStatus{Final: true, Succeeded: 1, Failed: 1}), true, true},
+		{"final with negative outcome", mustJSON(t, JobStatus{Final: true, Succeeded: -1}), true, true},
+		{"final with outcome unknown flag", mustJSON(t, JobStatus{Final: true, Failed: 1, OutcomeUnknown: true}), false, true},
+		{"final with skipped flag", mustJSON(t, JobStatus{Final: true, Succeeded: 1, Skipped: true}), true, true},
 		// A quoted `"final":true` inside Description is escaped in JSON, so the
 		// LIKE clauses must not mistake it for the Final key.
 		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), true, true},
@@ -187,11 +226,17 @@ func TestNeedsHeal(t *testing.T) {
 			pods:   []PipelinePod{{Phase: "Unknown"}},
 			want:   true,
 		},
+		{
+			name:   "dirty active plus succeeded status needs heal",
+			status: mustJSON(t, JobStatus{Active: 1, Succeeded: 1, Final: true}),
+			pods:   []PipelinePod{{Phase: "Succeeded"}},
+			want:   true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := needsHeal(tc.status, tc.pods); got != tc.want {
-				t.Errorf("needsHeal(%q, %+v) = %v, want %v", tc.status, tc.pods, got, tc.want)
+			if got := NeedsHeal(tc.status, tc.pods); got != tc.want {
+				t.Errorf("NeedsHeal(%q, %+v) = %v, want %v", tc.status, tc.pods, got, tc.want)
 			}
 		})
 	}
@@ -250,6 +295,15 @@ func TestStatusSearchClause(t *testing.T) {
 			wantOK:  true,
 			matches: []string{mustJSON(t, JobStatus{Skipped: true})},
 			misses:  []string{"", mustJSON(t, JobStatus{Succeeded: 1})},
+		},
+		{
+			word:    "unknown",
+			wantOK:  true,
+			matches: []string{mustJSON(t, JobStatus{OutcomeUnknown: true})},
+			misses: []string{
+				"", mustJSON(t, JobStatus{Active: 1}),
+				mustJSON(t, JobStatus{Description: "unknown host"}),
+			},
 		},
 		{word: "order-service", wantOK: false},
 		{word: "", wantOK: false},
@@ -326,4 +380,182 @@ func mustJSON(t *testing.T, v interface{}) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
+}
+
+// TestFinalStatusSQLEvaluatesLikeGoContract evaluates the actual SQL predicates
+// returned by validFinalWhereArgs / ConditionalStatusWhere /
+// DerivedTerminalStatusWhere against the same persisted JSON values as the Go
+// helpers. If either side drifts (e.g. succeeded:2 or active:1), this fails.
+func TestFinalStatusSQLEvaluatesLikeGoContract(t *testing.T) {
+	const jobName = "neutron-job-1"
+	statuses := []JobStatus{
+		{},
+		{Active: 1},
+		{Active: 10},
+		{Active: 2, Final: true, Succeeded: 1},
+		{Succeeded: 1},
+		{Failed: 1},
+		{Final: true, Succeeded: 1},
+		{Final: true, Failed: 1},
+		{Final: true, Active: 1, Succeeded: 1},
+		{Final: true, Succeeded: 2},
+		{Final: true, Succeeded: -1},
+		{Final: true, Succeeded: 1, Failed: 1},
+		{Final: true},
+		{Final: true, Succeeded: 1, Skipped: true},
+		{Final: true, Failed: 1, OutcomeUnknown: true},
+		{OutcomeUnknown: true},
+		{Skipped: true},
+		{Description: `saw "final":true and "succeeded":1`},
+	}
+	payloads := []string{"", "{}", `{not-json`}
+	for _, st := range statuses {
+		payloads = append(payloads, mustJSON(t, st))
+	}
+
+	validExpr, validArgs := validFinalWhereArgs()
+	condExpr, condArgs := ConditionalStatusWhere(jobName)
+	derivedExpr, derivedArgs := DerivedTerminalStatusWhere(jobName)
+
+	for _, payload := range payloads {
+		var parsed JobStatus
+		if payload != "" {
+			_ = json.Unmarshal([]byte(payload), &parsed)
+		}
+		env := sqlEnv{name: jobName, status: payload}
+		if got, want := evalSQL(t, validExpr, validArgs, env), IsValidFinalStatus(parsed); got != want {
+			t.Errorf("validFinal SQL(%s) = %v, want IsValidFinalStatus = %v", payload, got, want)
+		}
+		if got, want := evalSQL(t, condExpr, condArgs, env), StatusWriteAllowed(payload); got != want {
+			t.Errorf("ConditionalStatusWhere(%s) = %v, want StatusWriteAllowed = %v", payload, got, want)
+		}
+		if got, want := evalSQL(t, derivedExpr, derivedArgs, env), DerivedTerminalWriteAllowed(payload); got != want {
+			t.Errorf("DerivedTerminalStatusWhere(%s) = %v, want DerivedTerminalWriteAllowed = %v", payload, got, want)
+		}
+	}
+}
+
+type sqlEnv struct {
+	name   string
+	status string
+}
+
+// evalSQL evaluates the small SQL subset produced by the status predicates:
+// parentheses, AND/OR/NOT, `name = ?`, and
+// `COALESCE(status, '') [NOT] LIKE ?`. It mirrors MySQL precedence
+// (NOT > AND > OR) and LIKE patterns containing `%`.
+func evalSQL(t *testing.T, expr string, args []interface{}, env sqlEnv) bool {
+	t.Helper()
+	expr = strings.ReplaceAll(expr, "COALESCE(status, '')", "COALESCE_STATUS")
+	expr = strings.ReplaceAll(expr, "(", " ( ")
+	expr = strings.ReplaceAll(expr, ")", " ) ")
+	fields := strings.Fields(expr)
+	pos, argIdx := 0, 0
+
+	nextArg := func() string {
+		if argIdx >= len(args) {
+			t.Fatalf("SQL predicate used more placeholders than args: %q", expr)
+		}
+		s, ok := args[argIdx].(string)
+		if !ok {
+			t.Fatalf("arg %d is %T, want string", argIdx, args[argIdx])
+		}
+		argIdx++
+		return s
+	}
+
+	var parseOr, parseAnd, parseNot, parsePrimary func() bool
+	parseOr = func() bool {
+		v := parseAnd()
+		for pos < len(fields) && fields[pos] == "OR" {
+			pos++
+			rhs := parseAnd()
+			v = v || rhs
+		}
+		return v
+	}
+	parseAnd = func() bool {
+		v := parseNot()
+		for pos < len(fields) && fields[pos] == "AND" {
+			pos++
+			rhs := parseNot()
+			v = v && rhs
+		}
+		return v
+	}
+	parseNot = func() bool {
+		if pos < len(fields) && fields[pos] == "NOT" {
+			pos++
+			return !parseNot()
+		}
+		return parsePrimary()
+	}
+	parsePrimary = func() bool {
+		if pos >= len(fields) {
+			t.Fatalf("unexpected end of SQL predicate %q", expr)
+		}
+		switch fields[pos] {
+		case "(":
+			pos++
+			v := parseOr()
+			if pos >= len(fields) || fields[pos] != ")" {
+				t.Fatalf("unbalanced parentheses in %q", expr)
+			}
+			pos++
+			return v
+		case "name":
+			if pos+2 >= len(fields) || fields[pos+1] != "=" || fields[pos+2] != "?" {
+				t.Fatalf("unsupported name predicate in %q", expr)
+			}
+			pos += 3
+			return env.name == nextArg()
+		case "COALESCE_STATUS":
+			pos++
+			neg := false
+			if pos < len(fields) && fields[pos] == "NOT" {
+				neg = true
+				pos++
+			}
+			if pos+1 >= len(fields) || fields[pos] != "LIKE" || fields[pos+1] != "?" {
+				t.Fatalf("unsupported status predicate near %v", fields[pos:])
+			}
+			pos += 2
+			matched := sqlLike(env.status, nextArg())
+			if neg {
+				return !matched
+			}
+			return matched
+		default:
+			t.Fatalf("unsupported SQL token %q in %q", fields[pos], expr)
+			return false
+		}
+	}
+
+	got := parseOr()
+	if pos != len(fields) {
+		t.Fatalf("SQL predicate not fully consumed: %v", fields[pos:])
+	}
+	if argIdx != len(args) {
+		t.Fatalf("SQL predicate consumed %d args, got %d", argIdx, len(args))
+	}
+	return got
+}
+
+func sqlLike(s, pattern string) bool {
+	parts := strings.Split(pattern, "%")
+	if len(parts) == 1 {
+		return s == pattern
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for _, mid := range parts[1 : len(parts)-1] {
+		idx := strings.Index(s, mid)
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(mid):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
 }

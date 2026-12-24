@@ -84,11 +84,14 @@ func (s *Server) reconcileOnce() {
 			// Job disappears right after, the DB row already has an outcome
 			// and healStuckCompletedJobs can converge its pod phases.
 			log.Printf("reconciler: closing stale job %s (terminal %s ago, no notification)", j.Name, age.Truncate(time.Second))
-			_, ready := s.ensureTerminalStatus(j.Name, k8sJob, failed)
+			wrote, ready := s.ensureTerminalStatus(j.Name, k8sJob, failed)
 			if !ready {
 				continue
 			}
 			_ = s.repo.MarkJobCompleted(j.Name)
+			if wrote {
+				s.convergeCompletedPods(j.Name, failed)
+			}
 			continue
 		}
 		reason := k8sFailureReason(k8sJob)
@@ -105,6 +108,9 @@ func (s *Server) reconcileOnce() {
 			s.notifyJobCompleted(&j, failed, reason)
 		}
 		_ = s.repo.MarkJobCompleted(j.Name)
+		if wrote {
+			s.convergeCompletedPods(j.Name, failed)
+		}
 		outcome := "succeeded"
 		if failed {
 			outcome = "failed"
@@ -162,40 +168,154 @@ func (s *Server) healStuckCompletedJobs() {
 		log.Printf("reconciler: failed to list stuck completed jobs: %v", err)
 		return
 	}
+	deps := healDeps{
+		updateTerminal:  s.updateTerminalStatus,
+		writeNormalized: s.repo.UpdateDerivedTerminalStatus,
+		getJob:          s.repo.GetJobByName,
+		updatePod:       s.repo.UpdatePodStatusIfNotTerminal,
+		markUnknown:     s.markOutcomeUnknown,
+	}
 	for _, j := range jobs {
 		lookup := lookupHealJob(s.clientSet, s.config.Kubernetes.Namespace, j.Name)
-		if lookup.retry {
-			continue
-		}
-
-		// The K8s Job is authoritative when it is still around and terminal;
-		// when it is confirmed gone (TTL-cleaned), the DB status is the last
-		// record — if it already carries a terminal outcome (the runner
-		// reported it before the Job was cleaned up), pod phases can still
-		// converge from it. If neither source has an outcome, converge to
-		// Unknown without guessing success or failure.
-		failed, ok := resolveHealOutcome(lookup.job, j.Status)
-		if !ok {
-			s.markOutcomeUnknown(&j)
-			continue
-		}
-		if lookup.job != nil {
-			s.updateTerminalStatus(j.Name, lookup.job, failed)
-		}
-
-		// Write back terminal pod phases. The runner's final-report goroutine
-		// polls the K8s pod for at most ~10s and can give up before the pod
-		// reaches a terminal phase; once the job is marked completed the status
-		// page serves DB data only, so the phase would otherwise stay "Running"
-		// forever even though the job succeeded.
-		convergePodPhases(j.Pods, terminalPodPhase(failed), s.repo.UpdatePodStatusIfNotTerminal)
-
-		outcome := "succeeded"
-		if failed {
-			outcome = "failed"
-		}
-		log.Printf("reconciler: healed stuck completed job %s -> %s", j.Name, outcome)
+		healStuckCompletedJob(j, lookup, deps)
 	}
+}
+
+// healDeps bundles the side effects one heal attempt needs so the decision
+// logic can be exercised with injected write failures and CAS misses.
+type healDeps struct {
+	updateTerminal  func(jobName string, k8sJob *batchv1.Job, failed bool) (bool, error)
+	writeNormalized func(jobName string, status internal.JobStatus) (bool, error)
+	getJob          func(jobName string) (*internal.PipelineJob, error)
+	updatePod       func(uid, phase string) error
+	markUnknown     func(dbJob *internal.PipelineJob)
+}
+
+// healStuckCompletedJob heals one stuck completed row.
+//
+// The K8s Job is authoritative when it is still around and terminal; when it is
+// confirmed gone (TTL-cleaned), the DB status is the last record — if it already
+// carries a terminal outcome (the runner reported it before the Job was cleaned
+// up), pod phases can still converge from it. If neither source has an outcome,
+// converge to Unknown without guessing success or failure.
+//
+// A status write failure skips pod convergence for this tick so the row stays
+// in the stuck set and is retried; a CAS miss (a valid final outcome landed
+// concurrently, e.g. a runner final report) re-reads the row and converges pods
+// toward the outcome actually persisted instead of the stale snapshot.
+func healStuckCompletedJob(j internal.PipelineJob, lookup healJobLookup, deps healDeps) {
+	if lookup.retry {
+		return
+	}
+	failed, ok := resolveHealOutcome(lookup.job, j.Status)
+	if !ok {
+		deps.markUnknown(&j)
+		return
+	}
+
+	pods := j.Pods
+	switch {
+	case lookup.job != nil:
+		updated, err := deps.updateTerminal(j.Name, lookup.job, failed)
+		if err != nil {
+			log.Printf("reconciler: failed to write terminal outcome for %s, will retry: %v", j.Name, err)
+			return
+		}
+		if !updated {
+			freshFailed, freshPods, ok := reloadHealedOutcome(deps, j.Name)
+			if !ok {
+				return
+			}
+			failed, pods = freshFailed, freshPods
+		}
+	default:
+		// K8s Job is confirmed gone: the DB status is the only outcome source.
+		// Normalize a dirty row (e.g. active:1 alongside succeeded:1) so it
+		// leaves the stuck set.
+		normalized, needWrite := normalizedTerminalStatus(j.Status, failed)
+		if needWrite {
+			updated, err := deps.writeNormalized(j.Name, normalized)
+			if err != nil {
+				log.Printf("reconciler: failed to normalize terminal outcome for %s, will retry: %v", j.Name, err)
+				return
+			}
+			if !updated {
+				freshFailed, freshPods, ok := reloadHealedOutcome(deps, j.Name)
+				if !ok {
+					return
+				}
+				failed, pods = freshFailed, freshPods
+			}
+		}
+	}
+
+	// Write back terminal pod phases. The runner's final-report goroutine polls
+	// the K8s pod for at most ~10s and can give up before the pod reaches a
+	// terminal phase; once the job is marked completed the status page serves
+	// DB data only, so the phase would otherwise stay "Running" forever even
+	// though the job succeeded.
+	convergePodPhases(pods, terminalPodPhase(failed), deps.updatePod)
+
+	outcome := "succeeded"
+	if failed {
+		outcome = "failed"
+	}
+	log.Printf("reconciler: healed stuck completed job %s -> %s", j.Name, outcome)
+}
+
+// reloadHealedOutcome refreshes the row after a terminal CAS miss and derives
+// the outcome to converge pods toward from the persisted valid final status.
+// ok=false means nothing was persisted yet (or the read failed): retry next tick.
+func reloadHealedOutcome(deps healDeps, jobName string) (failed bool, pods []internal.PipelinePod, ok bool) {
+	fresh, err := deps.getJob(jobName)
+	if err != nil {
+		log.Printf("reconciler: failed to re-read %s after terminal CAS miss, will retry: %v", jobName, err)
+		return false, nil, false
+	}
+	failed, ok = persistedOutcome(fresh.Status)
+	if !ok {
+		return false, nil, false
+	}
+	return failed, fresh.Pods, true
+}
+
+// persistedOutcome extracts the outcome from a persisted status, accepting
+// only the canonical valid final shape. ok=false when the row holds no valid
+// final outcome (the next tick will heal or mark it Unknown).
+func persistedOutcome(statusJSON string) (failed bool, ok bool) {
+	var status internal.JobStatus
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		return false, false
+	}
+	if !internal.IsValidFinalStatus(status) {
+		return false, false
+	}
+	return status.Failed == 1, true
+}
+
+// normalizedTerminalStatus cleans a persisted status whose K8s Job is gone
+// into a canonical final status (active=0, final=true, exactly one outcome
+// flag), preserving descriptive fields. needWrite=false means the row is
+// already a clean valid final status.
+func normalizedTerminalStatus(statusJSON string, failed bool) (status internal.JobStatus, needWrite bool) {
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		return internal.JobStatus{}, false
+	}
+	if internal.IsValidFinalStatus(status) {
+		return status, false
+	}
+	status.Active = 0
+	status.Skipped = false
+	status.OutcomeUnknown = false
+	status.Final = true
+	status.Succeeded = 0
+	status.Failed = 0
+	if failed {
+		status.Failed = 1
+	} else {
+		status.Succeeded = 1
+	}
+	return status, true
 }
 
 // healJobLookup classifies the K8s Job state for healing a stuck completed row.
@@ -243,6 +363,18 @@ func resolveHealOutcome(k8sJob *batchv1.Job, statusJSON string) (failed bool, ok
 	return status.Failed > 0, true
 }
 
+// convergeCompletedPods writes terminal pod phases for a job the reconciler
+// just closed out, so the same tick's heal pass does not need to re-fetch the
+// K8s Job for it.
+func (s *Server) convergeCompletedPods(jobName string, failed bool) {
+	fresh, err := s.repo.GetJobByName(jobName)
+	if err != nil {
+		log.Printf("reconciler: failed to load pods of completed job %s: %v", jobName, err)
+		return
+	}
+	convergePodPhases(fresh.Pods, terminalPodPhase(failed), s.repo.UpdatePodStatusIfNotTerminal)
+}
+
 // convergePodPhases writes phase to every cached pod that still claims to be
 // live, logging failures so a later reconciler tick retries the update.
 func convergePodPhases(pods []internal.PipelinePod, phase string, update func(uid, phase string) error) {
@@ -275,7 +407,7 @@ func (s *Server) updateTerminalStatus(jobName string, k8sJob *batchv1.Job, faile
 
 // terminalStatusFromK8sJob builds the terminal status derived from a finished
 // K8s Job. Final=true protects the recorded outcome from later non-final status
-// writes; UpdateJobStatusIfNotFinal prevents it from replacing an earlier
+// writes; UpdateDerivedTerminalStatus prevents it from replacing an earlier
 // authoritative final report.
 func terminalStatusFromK8sJob(k8sJob *batchv1.Job, failed bool) internal.JobStatus {
 	ann := k8sJob.Annotations
@@ -308,9 +440,13 @@ func (s *Server) markOutcomeUnknown(dbJob *internal.PipelineJob) {
 			return
 		}
 		updated, err := s.repo.UpdateJobStatusIfNotFinal(dbJob.Name, status)
-		if err != nil || !updated {
-			// A final outcome landed concurrently, or the write failed: do not
-			// touch pod phases on the basis of an unwritten status.
+		if err != nil {
+			log.Printf("reconciler: failed to mark job %s outcome unknown, will retry: %v", dbJob.Name, err)
+			return
+		}
+		if !updated {
+			// A final outcome landed concurrently: do not touch pod phases on
+			// the basis of an unwritten status.
 			return
 		}
 		log.Printf("reconciler: marked completed job %s outcome unknown (K8s Job gone, no terminal status)", dbJob.Name)
