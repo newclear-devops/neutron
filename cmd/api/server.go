@@ -329,8 +329,9 @@ func (s *Server) handleStatus(c *gin.Context) {
 		existing.Final && (existing.Succeeded > 0 || existing.Failed > 0) {
 		k8sStatus = existing
 	}
-	// Update database with derived status
-	_ = s.repo.UpdateJobStatus(jobName, k8sStatus)
+	// Update database with derived status, atomically refusing to overwrite a
+	// final terminal outcome that landed after the guard check above.
+	_, _ = s.repo.UpdateJobStatusIfNotFinal(jobName, k8sStatus)
 
 	// Store pod info in database
 	if dbErr == nil {
@@ -486,8 +487,17 @@ func (s *Server) handleReport(c *gin.Context) {
 			}
 		}
 	}
-	if err := s.repo.UpdateJobStatus(jobName, status); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	// Per-step reports must not overwrite a final terminal outcome (runner
+	// final report, kill, or reconciler); the final report itself writes
+	// unconditionally because it is authoritative.
+	var statusErr error
+	if isFinalReport(status) {
+		statusErr = s.repo.UpdateJobStatus(jobName, status)
+	} else {
+		_, statusErr = s.repo.UpdateJobStatusIfNotFinal(jobName, status)
+	}
+	if statusErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": statusErr.Error()})
 		return
 	}
 	// Sync pod phase from K8s on every non-terminal report

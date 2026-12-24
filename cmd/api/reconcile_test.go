@@ -1,12 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"neutron/internal"
 )
 
 func TestJobTerminalTime(t *testing.T) {
@@ -151,6 +155,84 @@ func TestTerminalPodPhase(t *testing.T) {
 	if got := terminalPodPhase(true); got != "Failed" {
 		t.Errorf("terminalPodPhase(true) = %q, want Failed", got)
 	}
+}
+
+func TestTerminalStatusFromK8sJob(t *testing.T) {
+	k8sJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			"sourceType": "GitLab",
+			"triggerType": "PUSH",
+			"gitPath": "git@example.com:g/p.git",
+			"sourceLink": "https://example.com/projects/g/p",
+			"sourceUrl": "https://example.com/g/p/-/tree/main",
+		}},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+			Type:   batchv1.JobFailed,
+			Status: v1.ConditionTrue,
+			Reason: "BackoffLimitExceeded",
+		}}},
+	}
+
+	failed := terminalStatusFromK8sJob(k8sJob, true)
+	if !failed.Final || failed.Failed != 1 || failed.Succeeded != 0 {
+		t.Errorf("failed status = %+v, want final terminal failure", failed)
+	}
+	if failed.Description != "BackoffLimitExceeded" || failed.WebhookType != "GitLab" || failed.TriggerType != "PUSH" {
+		t.Errorf("descriptive fields lost: %+v", failed)
+	}
+	encoded, err := json.Marshal(failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"final":true`) {
+		t.Errorf("derived status must carry final:true so status polls cannot clobber it: %s", encoded)
+	}
+
+	succeeded := terminalStatusFromK8sJob(k8sJob, false)
+	if !succeeded.Final || succeeded.Succeeded != 1 || succeeded.Failed != 0 {
+		t.Errorf("succeeded status = %+v, want final terminal success", succeeded)
+	}
+}
+
+func TestOutcomeUnknownStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		status string
+		wantOK bool
+	}{
+		{"active-only status converges", mustMarshalStatus(t, internal.JobStatus{Active: 1, TriggerType: "PUSH"}), true},
+		{"empty status converges", "", true},
+		{"already unknown is skipped", mustMarshalStatus(t, internal.JobStatus{OutcomeUnknown: true}), false},
+		{"skipped run is untouched", mustMarshalStatus(t, internal.JobStatus{Skipped: true}), false},
+		{"final terminal status is untouched", mustMarshalStatus(t, internal.JobStatus{Failed: 1, Final: true}), false},
+		{"corrupted json is untouched", `{not-json`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := outcomeUnknownStatus(tc.status)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got.Active != 0 || got.Succeeded != 0 || got.Failed != 0 || !got.OutcomeUnknown || got.Final || got.Description == "" {
+				t.Errorf("converged status = %+v, want active cleared and outcome_unknown set", got)
+			}
+			if tc.status != "" && got.TriggerType != "PUSH" {
+				t.Errorf("descriptive fields lost: %+v", got)
+			}
+		})
+	}
+}
+
+func mustMarshalStatus(t *testing.T, status internal.JobStatus) string {
+	t.Helper()
+	b, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestK8sFailureReason(t *testing.T) {

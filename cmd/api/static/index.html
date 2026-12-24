@@ -2265,6 +2265,7 @@
                     : '<p style="color:#999;margin-top:12px">No pods found.</p>') +
                 (appConfig.logUrl ? '<p class="log-hint">Click pod name to view logs on external platform</p>' : '') +
                 (stuck ? '<p style="color:#b06000;margin-top:12px">The Kubernetes Job for this run has already been cleaned up, so no further status will arrive. Its outcome is unknown.</p>' : '') +
+                (status.outcome_unknown ? '<p style="color:#b06000;margin-top:12px">The Kubernetes Job for this run is gone and no final outcome was recorded, so the result is unknown.</p>' : '') +
                 (status.skipped ? '<p style="color:#7c3aed;margin-top:12px">This trigger was skipped because another run of the same job was still running.</p>' : '') +
                 // Laid out as two columns matching the pod table's, so Kill sits
                 // under the Status column and the benign actions stay under Pod.

@@ -11,6 +11,7 @@ func TestIsStuckJobStatus(t *testing.T) {
 	terminalFail := mustJSON(t, JobStatus{Failed: 1})
 	active := mustJSON(t, JobStatus{Active: 1})
 	skipped := mustJSON(t, JobStatus{Skipped: true})
+	unknown := mustJSON(t, JobStatus{OutcomeUnknown: true})
 
 	cases := []struct {
 		name  string
@@ -23,6 +24,7 @@ func TestIsStuckJobStatus(t *testing.T) {
 		{"succeeded status is terminal", terminalSuccess, false},
 		{"failed status is terminal", terminalFail, false},
 		{"skipped status is not stuck", skipped, false},
+		{"outcome-unknown status is not stuck", unknown, false},
 		{"corrupted non-empty json is not stuck", `{not-json`, false},
 	}
 	for _, tc := range cases {
@@ -34,9 +36,35 @@ func TestIsStuckJobStatus(t *testing.T) {
 	}
 }
 
+func TestHasFinalStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		status string
+		want   bool
+	}{
+		{"empty status", "", false},
+		{"active-only status", mustJSON(t, JobStatus{Active: 1}), false},
+		{"runner final report", mustJSON(t, JobStatus{Succeeded: 1, Final: true}), true},
+		{"reconciler final status", mustJSON(t, JobStatus{Failed: 1, Final: true}), true},
+		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), false},
+		// A quoted `"final":true` inside Description is escaped in JSON, so the
+		// LIKE clause must not mistake it for the Final key.
+		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), false},
+		{"corrupted status", `{not-json`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasFinalStatus(tc.status); got != tc.want {
+				t.Errorf("hasFinalStatus(%q) = %v, want %v", tc.status, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNeedsHeal(t *testing.T) {
 	terminalSuccess := mustJSON(t, JobStatus{Succeeded: 1})
 	active := mustJSON(t, JobStatus{Active: 1})
+	outcomeUnknown := mustJSON(t, JobStatus{OutcomeUnknown: true})
 
 	cases := []struct {
 		name   string
@@ -81,6 +109,18 @@ func TestNeedsHeal(t *testing.T) {
 			name:   "terminal status with failed pod is fine",
 			status: terminalSuccess,
 			pods:   []PipelinePod{{Phase: "Failed"}},
+			want:   false,
+		},
+		{
+			name:   "outcome-unknown status with unknown pod is converged",
+			status: outcomeUnknown,
+			pods:   []PipelinePod{{Phase: "Unknown"}},
+			want:   false,
+		},
+		{
+			name:   "outcome-unknown status is skipped idempotently",
+			status: outcomeUnknown,
+			pods:   []PipelinePod{{Phase: "Running"}},
 			want:   false,
 		},
 	}
@@ -129,6 +169,7 @@ func TestStatusSearchClause(t *testing.T) {
 				mustJSON(t, JobStatus{Succeeded: 1}),
 				mustJSON(t, JobStatus{Failed: 1}),
 				mustJSON(t, JobStatus{Skipped: true}),
+				mustJSON(t, JobStatus{OutcomeUnknown: true}),
 				// Deliberately loose on the negated side: any occurrence of the
 				// flag means there is activity, so the run is not pending.
 				mustJSON(t, JobStatus{Active: 10}),
