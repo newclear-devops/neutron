@@ -84,7 +84,10 @@ func (s *Server) reconcileOnce() {
 			// Job disappears right after, the DB row already has an outcome
 			// and healStuckCompletedJobs can converge its pod phases.
 			log.Printf("reconciler: closing stale job %s (terminal %s ago, no notification)", j.Name, age.Truncate(time.Second))
-			s.updateTerminalStatus(j.Name, k8sJob, failed)
+			_, ready := s.ensureTerminalStatus(j.Name, k8sJob, failed)
+			if !ready {
+				continue
+			}
 			_ = s.repo.MarkJobCompleted(j.Name)
 			continue
 		}
@@ -92,15 +95,55 @@ func (s *Server) reconcileOnce() {
 		if failed && reason == "" {
 			reason = "runner 未上报最终状态（容器异常退出或被杀死）"
 		}
-		s.updateTerminalStatus(j.Name, k8sJob, failed)
-		s.notifyJobCompleted(&j, failed, reason)
+		wrote, ready := s.ensureTerminalStatus(j.Name, k8sJob, failed)
+		if !ready {
+			continue
+		}
+		// Only notify when this call wrote the terminal status; a CAS miss
+		// means a runner final report (or an earlier reconcile) already did.
+		if wrote {
+			s.notifyJobCompleted(&j, failed, reason)
+		}
 		_ = s.repo.MarkJobCompleted(j.Name)
 		outcome := "succeeded"
 		if failed {
 			outcome = "failed"
 		}
-		log.Printf("reconciler: job %s %s without a final runner report (terminal %s ago), sent completion notification", j.Name, outcome, age.Truncate(time.Second))
+		log.Printf("reconciler: job %s %s without a final runner report (terminal %s ago)", j.Name, outcome, age.Truncate(time.Second))
 	}
+}
+
+// ensureTerminalStatus persists a K8s-derived terminal outcome and reports
+// whether the row is ready to be marked completed. On a DB write error it
+// returns ready=false so the caller defers both notification and completion,
+// leaving the row for the next reconciler tick. On a CAS miss it re-reads the
+// persisted status and only accepts completion when a valid final outcome
+// already exists; wrote=false tells the caller not to send a second notification.
+func (s *Server) ensureTerminalStatus(jobName string, k8sJob *batchv1.Job, failed bool) (wrote bool, ready bool) {
+	updated, err := s.updateTerminalStatus(jobName, k8sJob, failed)
+	var existing internal.JobStatus
+	if !updated && err == nil {
+		existing, err = s.repo.GetJobStatus(jobName)
+	}
+	wrote, ready = terminalWriteDecision(updated, err, existing)
+	if !ready {
+		log.Printf("reconciler: terminal outcome for %s not persisted (will retry): %v", jobName, err)
+	}
+	return wrote, ready
+}
+
+// terminalWriteDecision decides whether a completion notification (wrote) and
+// completion marking (ready) are allowed after attempting to persist a
+// K8s-derived terminal status. A DB error defers both; a CAS miss is accepted
+// only when a valid final outcome is already persisted, without re-notifying.
+func terminalWriteDecision(updated bool, err error, existing internal.JobStatus) (wrote bool, ready bool) {
+	if err != nil {
+		return false, false
+	}
+	if updated {
+		return true, true
+	}
+	return false, isFinalReport(existing)
 }
 
 // healStuckCompletedJobs corrects jobs that are marked completed in the DB but
@@ -145,7 +188,7 @@ func (s *Server) healStuckCompletedJobs() {
 		// reaches a terminal phase; once the job is marked completed the status
 		// page serves DB data only, so the phase would otherwise stay "Running"
 		// forever even though the job succeeded.
-		convergePodPhases(j.Pods, terminalPodPhase(failed), s.repo.UpdatePodStatus)
+		convergePodPhases(j.Pods, terminalPodPhase(failed), s.repo.UpdatePodStatusIfNotTerminal)
 
 		outcome := "succeeded"
 		if failed {
@@ -204,7 +247,7 @@ func resolveHealOutcome(k8sJob *batchv1.Job, statusJSON string) (failed bool, ok
 // live, logging failures so a later reconciler tick retries the update.
 func convergePodPhases(pods []internal.PipelinePod, phase string, update func(uid, phase string) error) {
 	for _, pod := range pods {
-		if internal.IsConvergedPodPhase(pod.Phase) {
+		if internal.IsConvergedPodPhase(pod.Phase, phase) {
 			continue
 		}
 		if err := update(pod.PodUid, phase); err != nil {
@@ -223,11 +266,11 @@ func terminalPodPhase(failed bool) string {
 
 // updateTerminalStatus writes a terminal JobStatus derived from K8s Job
 // annotations so the status page (which serves DB data for completed jobs)
-// shows an outcome even though the runner never reported one. The final flag
-// marks it authoritative so status polls cannot clobber it, and the conditional
-// write ensures a late runner final report is never overwritten.
-func (s *Server) updateTerminalStatus(jobName string, k8sJob *batchv1.Job, failed bool) {
-	_, _ = s.repo.UpdateJobStatusIfNotFinal(jobName, terminalStatusFromK8sJob(k8sJob, failed))
+// shows an outcome even though the runner never reported one. The conditional
+// write protects an existing valid final outcome (runner or earlier reconcile)
+// while allowing recovery of active, Unknown, or malformed-final rows.
+func (s *Server) updateTerminalStatus(jobName string, k8sJob *batchv1.Job, failed bool) (bool, error) {
+	return s.repo.UpdateDerivedTerminalStatus(jobName, terminalStatusFromK8sJob(k8sJob, failed))
 }
 
 // terminalStatusFromK8sJob builds the terminal status derived from a finished
@@ -259,7 +302,7 @@ func terminalStatusFromK8sJob(k8sJob *batchv1.Job, failed bool) internal.JobStat
 // phases off "Running" so the UI stops showing a live run. Pod convergence is
 // retried independently so an interrupted pod write heals on a later tick.
 func (s *Server) markOutcomeUnknown(dbJob *internal.PipelineJob) {
-	if !isOutcomeUnknownStatus(dbJob.Status) {
+	if !internal.IsOutcomeUnknownStatus(dbJob.Status) {
 		status, ok := outcomeUnknownStatus(dbJob.Status)
 		if !ok {
 			return
@@ -271,19 +314,24 @@ func (s *Server) markOutcomeUnknown(dbJob *internal.PipelineJob) {
 			return
 		}
 		log.Printf("reconciler: marked completed job %s outcome unknown (K8s Job gone, no terminal status)", dbJob.Name)
+	} else {
+		// Re-read current state: a runner final report may have landed since
+		// ListStuckCompletedJobs took its snapshot. Never write Unknown pod
+		// phases over a recovered terminal outcome from stale pod data.
+		fresh, err := s.repo.GetJobByName(dbJob.Name)
+		if err != nil || !internal.IsOutcomeUnknownStatus(fresh.Status) {
+			return
+		}
+		dbJob = fresh
 	}
-	convergePodPhases(dbJob.Pods, "Unknown", s.repo.UpdatePodStatus)
-}
-
-func isOutcomeUnknownStatus(statusJSON string) bool {
-	var status internal.JobStatus
-	return json.Unmarshal([]byte(statusJSON), &status) == nil && status.OutcomeUnknown
+	convergePodPhases(dbJob.Pods, "Unknown", s.repo.UpdatePodStatusIfNotTerminal)
 }
 
 // outcomeUnknownStatus converts a non-terminal status into an explicit
 // outcome-unknown status, preserving descriptive fields. Returns ok=false when
-// there is nothing to converge (corrupted JSON, already unknown, or a final
-// terminal outcome that must not be touched).
+// there is nothing to converge (corrupted JSON, already unknown, skipped, or a
+// valid final outcome that must not be touched). A malformed "final":true with
+// no succeeded/failed outcome is recoverable.
 func outcomeUnknownStatus(statusJSON string) (internal.JobStatus, bool) {
 	var status internal.JobStatus
 	if statusJSON != "" {
@@ -291,10 +339,14 @@ func outcomeUnknownStatus(statusJSON string) (internal.JobStatus, bool) {
 			return internal.JobStatus{}, false
 		}
 	}
-	if status.Skipped || status.OutcomeUnknown || status.Succeeded > 0 || status.Failed > 0 || status.Final {
+	if status.Skipped || status.OutcomeUnknown ||
+		(status.Final && (status.Succeeded > 0 || status.Failed > 0)) {
 		return internal.JobStatus{}, false
 	}
 	status.Active = 0
+	// Drop a malformed final flag: an Unknown row must not look final, and its
+	// only protection should be outcome_unknown.
+	status.Final = false
 	status.OutcomeUnknown = true
 	status.Description = "Kubernetes Job 已不存在，任务结果未知"
 	return status, true

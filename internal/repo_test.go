@@ -38,11 +38,12 @@ func TestIsStuckJobStatus(t *testing.T) {
 
 func TestConditionalStatusWhere(t *testing.T) {
 	query, args := ConditionalStatusWhere("neutron-job-1")
-	wantQuery := "name = ? AND COALESCE(status, '') NOT LIKE ? AND COALESCE(status, '') NOT LIKE ?"
+	validFinal, finalArgs := validFinalWhereArgs()
+	wantQuery := "name = ? AND COALESCE(status, '') NOT LIKE ? AND NOT " + validFinal
+	wantArgs := append([]interface{}{"neutron-job-1", OutcomeUnknownStatusClause}, finalArgs...)
 	if query != wantQuery {
 		t.Fatalf("query = %q, want %q", query, wantQuery)
 	}
-	wantArgs := []interface{}{"neutron-job-1", FinalStatusClause, OutcomeUnknownStatusClause}
 	if len(args) != len(wantArgs) {
 		t.Fatalf("args = %v, want %v", args, wantArgs)
 	}
@@ -52,28 +53,69 @@ func TestConditionalStatusWhere(t *testing.T) {
 		}
 	}
 
+	derivedQuery, derivedArgs := DerivedTerminalStatusWhere("neutron-job-1")
+	wantDerived := "name = ? AND NOT " + validFinal
+	if derivedQuery != wantDerived {
+		t.Fatalf("derived query = %q, want %q", derivedQuery, wantDerived)
+	}
+	wantDerivedArgs := append([]interface{}{"neutron-job-1"}, finalArgs...)
+	if len(derivedArgs) != len(wantDerivedArgs) {
+		t.Fatalf("derived args = %v, want %v", derivedArgs, wantDerivedArgs)
+	}
+	for i := range wantDerivedArgs {
+		if derivedArgs[i] != wantDerivedArgs[i] {
+			t.Errorf("derived args[%d] = %v, want %v", i, derivedArgs[i], wantDerivedArgs[i])
+		}
+	}
+
 	cases := []struct {
-		name   string
-		status string
-		want   bool
+		name        string
+		status      string
+		wantAllowed bool           // non-final writes (StatusWriteAllowed)
+		wantDerived bool           // K8s-derived terminal writes (DerivedTerminalWriteAllowed)
 	}{
-		{"empty status", "", true},
-		{"active-only status", mustJSON(t, JobStatus{Active: 1}), true},
-		{"runner final report", mustJSON(t, JobStatus{Succeeded: 1, Final: true}), false},
-		{"reconciler final status", mustJSON(t, JobStatus{Failed: 1, Final: true}), false},
-		{"outcome unknown status", mustJSON(t, JobStatus{OutcomeUnknown: true}), false},
-		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), true},
+		{"empty status", "", true, true},
+		{"active-only status", mustJSON(t, JobStatus{Active: 1}), true, true},
+		{"runner final report", mustJSON(t, JobStatus{Succeeded: 1, Final: true}), false, false},
+		{"reconciler final status", mustJSON(t, JobStatus{Failed: 1, Final: true}), false, false},
+		{"outcome unknown status", mustJSON(t, JobStatus{OutcomeUnknown: true}), false, true},
+		{"malformed final without outcome", mustJSON(t, JobStatus{Final: true, Active: 1}), true, true},
+		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), true, true},
 		// A quoted `"final":true` inside Description is escaped in JSON, so the
 		// LIKE clauses must not mistake it for the Final key.
-		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), true},
-		{"corrupted status", `{not-json`, true},
+		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), true, true},
+		{"corrupted status", `{not-json`, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := StatusWriteAllowed(tc.status); got != tc.want {
-				t.Errorf("StatusWriteAllowed(%q) = %v, want %v", tc.status, got, tc.want)
+			if got := StatusWriteAllowed(tc.status); got != tc.wantAllowed {
+				t.Errorf("StatusWriteAllowed(%q) = %v, want %v", tc.status, got, tc.wantAllowed)
+			}
+			if got := DerivedTerminalWriteAllowed(tc.status); got != tc.wantDerived {
+				t.Errorf("DerivedTerminalWriteAllowed(%q) = %v, want %v", tc.status, got, tc.wantDerived)
 			}
 		})
+	}
+}
+
+func TestIsConvergedPodPhase(t *testing.T) {
+	cases := []struct {
+		phase  string
+		target string
+		want   bool
+	}{
+		{"Succeeded", "Failed", true},
+		{"Failed", "Succeeded", true},
+		{"Unknown", "Succeeded", false},
+		{"Unknown", "Failed", false},
+		{"Unknown", "Unknown", true},
+		{"Running", "Unknown", false},
+		{"Pending", "Succeeded", false},
+	}
+	for _, tc := range cases {
+		if got := IsConvergedPodPhase(tc.phase, tc.target); got != tc.want {
+			t.Errorf("IsConvergedPodPhase(%q, %q) = %v, want %v", tc.phase, tc.target, got, tc.want)
+		}
 	}
 }
 
@@ -137,6 +179,12 @@ func TestNeedsHeal(t *testing.T) {
 			name:   "outcome-unknown status still heals a running pod",
 			status: outcomeUnknown,
 			pods:   []PipelinePod{{Phase: "Running"}},
+			want:   true,
+		},
+		{
+			name:   "terminal status with Unknown pod needs real phase write",
+			status: terminalSuccess,
+			pods:   []PipelinePod{{Phase: "Unknown"}},
 			want:   true,
 		},
 	}

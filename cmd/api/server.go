@@ -290,31 +290,25 @@ func (s *Server) handleStatus(c *gin.Context) {
 		return
 	}
 
-	// Derive status from K8s job. A terminal K8s Job yields a final status
-	// (same shape as the reconciler's), so a stale concurrent active:1 poll
-	// cannot overwrite it via the conditional write below.
+	// Derive status from the K8s Job, using the same condition-based terminal
+	// check as the reconciler (CompletionTime / JobFailed condition).
 	k8sStatus := statusFromK8sJob(job)
-	terminal := isTerminalK8sStatus(&job.Status)
-	// Don't clobber an already-settled DB status with a stale K8s read. The
-	// runner's final report (final:true), a reconciler-derived final outcome,
-	// and a converged outcome_unknown result are all authoritative for what
-	// the status page shows; a status poll racing them can read the K8s Job
-	// while it still shows Active>0 and overwrite the outcome with active:1.
-	//
-	// The status is re-read here (rather than trusting dbJob.Status from the
-	// top of this handler) because a final report or Unknown convergence can
-	// land between the initial read and this write. This is best-effort — the
-	// conditional UPDATE in UpdateJobStatusIfNotFinal atomically enforces the
-	// same guard, and the reconciler's healStuckCompletedJobs is the guarantee
-	// that such jobs converge.
-	if existing, err := s.repo.GetJobStatus(jobName); err == nil &&
-		(isFinalReport(existing) || existing.OutcomeUnknown) {
+	terminal := hasJobTerminalTime(job)
+	// A valid final outcome (runner report or reconciler) is authoritative for
+	// the response and must not be replaced by a stale K8s read.
+	if existing, err := s.repo.GetJobStatus(jobName); err == nil && isFinalReport(existing) {
 		k8sStatus = existing
 	}
-	// Update database with derived status, atomically refusing to overwrite a
-	// final terminal outcome or a converged Unknown result that landed after
-	// the guard check above.
-	_, _ = s.repo.UpdateJobStatusIfNotFinal(jobName, k8sStatus)
+	// Only active rows get their status cached here. A terminal K8s Job is left
+	// for the reconciler to close out after the final-report grace window:
+	// writing a final status without notifying would make the reconciler's CAS
+	// miss and permanently suppress the completion notification. The response
+	// still carries the live K8s-derived status.
+	if !terminal {
+		if _, err := s.repo.UpdateJobStatusIfNotFinal(jobName, k8sStatus); err != nil {
+			log.Printf("status %s: failed to persist status: %v", jobName, err)
+		}
+	}
 
 	// Store pod info in database
 	if dbErr == nil {
@@ -331,15 +325,10 @@ func (s *Server) handleStatus(c *gin.Context) {
 					Phase:   string(pod.Status.Phase),
 				})
 			} else {
-				// Update existing pod status
-				_ = s.repo.UpdatePodStatus(string(pod.UID), string(pod.Status.Phase))
+				// Update existing pod status without clobbering a terminal phase
+				_ = s.repo.UpdatePodStatusIfNotTerminal(string(pod.UID), string(pod.Status.Phase))
 			}
 		}
-	}
-
-	// If job is completed, mark it in database
-	if terminal {
-		_ = s.repo.MarkJobCompleted(jobName)
 	}
 
 	var reportUrl string
@@ -449,18 +438,24 @@ func isFinalReport(status internal.JobStatus) bool {
 	return status.Final && (status.Succeeded > 0 || status.Failed > 0)
 }
 
-// isTerminalK8sStatus reports whether the K8s Job has reached a terminal state.
-func isTerminalK8sStatus(st *batchv1.JobStatus) bool {
-	return st.Succeeded > 0 || st.Failed > 0
+// validateIncomingReport rejects malformed final reports (final:true without a
+// succeeded/failed outcome) that would otherwise persist a "final":true row with
+// no outcome and lock out later real results via the conditional UPDATE. It
+// also strips outcome_unknown, which is server-derived by the reconciler only.
+func validateIncomingReport(status *internal.JobStatus) error {
+	if status.Final && status.Succeeded == 0 && status.Failed == 0 {
+		return errors.New("final report must include succeeded or failed")
+	}
+	status.OutcomeUnknown = false
+	return nil
 }
 
-// statusFromK8sJob derives the JobStatus to persist from a K8s Job read. A
-// terminal Job produces a final status (reusing the reconciler's builder so
-// the outcome is protected from stale active:1 polls); a still-active Job
-// produces a non-final status that the conditional write refuses to apply over
-// an already recorded final or outcome_unknown result.
+// statusFromK8sJob derives the JobStatus to show/persist from a K8s Job read.
+// Terminal detection reuses the reconciler's condition-based jobTerminalTime;
+// a still-active Job produces a non-final status that the conditional write
+// refuses to apply over a recorded final or outcome_unknown result.
 func statusFromK8sJob(job *batchv1.Job) internal.JobStatus {
-	if isTerminalK8sStatus(&job.Status) {
+	if hasJobTerminalTime(job) {
 		return terminalStatusFromK8sJob(job, job.Status.Succeeded == 0)
 	}
 	ann := job.Annotations
@@ -481,6 +476,10 @@ func (s *Server) handleReport(c *gin.Context) {
 	jobName := c.Param("jobName")
 	var status internal.JobStatus
 	if err := c.ShouldBindJSON(&status); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validateIncomingReport(&status); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -516,7 +515,7 @@ func (s *Server) handleReport(c *gin.Context) {
 		if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
 			for _, pod := range dbJob.Pods {
 				if k8sPod, err := s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), pod.PodName, metav1.GetOptions{}); err == nil {
-					_ = s.repo.UpdatePodStatus(pod.PodUid, string(k8sPod.Status.Phase))
+					_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, string(k8sPod.Status.Phase))
 				}
 			}
 		}
@@ -546,12 +545,12 @@ func (s *Server) handleReport(c *gin.Context) {
 						k8sPod, err := s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), pod.PodName, metav1.GetOptions{})
 						if err != nil {
 							// Pod gone — use runner's reported phase
-							_ = s.repo.UpdatePodStatus(pod.PodUid, finalPhase)
+							_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, finalPhase)
 							continue
 						}
 						phase := string(k8sPod.Status.Phase)
 						if phase == "Succeeded" || phase == "Failed" {
-							_ = s.repo.UpdatePodStatus(pod.PodUid, phase)
+							_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, phase)
 						} else {
 							allSynced = false
 						}
@@ -605,7 +604,7 @@ func (s *Server) handleReportPod(c *gin.Context) {
 			Phase:   string(pod.Status.Phase),
 		})
 	} else {
-		_ = s.repo.UpdatePodStatus(string(pod.UID), string(pod.Status.Phase))
+		_ = s.repo.UpdatePodStatusIfNotTerminal(string(pod.UID), string(pod.Status.Phase))
 	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true})

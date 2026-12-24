@@ -684,6 +684,7 @@
             var statusIcon = '⏳';
             var statusColor = '#999';
             if (st.skipped) { statusIcon = '⏭️'; statusColor = '#8b5cf6'; }
+            else if (st.outcome_unknown) { statusIcon = '❓'; statusColor = '#b06000'; }
             else if (st.succeeded > 0) { statusIcon = '✅'; statusColor = '#00cc66'; }
             else if (st.failed > 0) { statusIcon = '❌'; statusColor = '#ff3333'; }
             else if (st.active > 0) { statusIcon = '🔄'; statusColor = '#3399ff'; }
@@ -1217,6 +1218,8 @@
             var statusHtml = '';
             if (status.skipped) {
                 statusHtml = '<span style="color:#7c3aed">Skipped</span>';
+            } else if (status.outcome_unknown) {
+                statusHtml = '<span style="color:#b06000" title="Kubernetes Job 已不存在，任务结果未知">Unknown</span>';
             } else if (status.active > 0) {
                 statusHtml = '<span style="color:#2563eb">Running</span>';
             } else if (status.failed > 0) {

@@ -210,6 +210,7 @@ func TestOutcomeUnknownStatus(t *testing.T) {
 		{"already unknown is skipped", mustMarshalStatus(t, internal.JobStatus{OutcomeUnknown: true}), false},
 		{"skipped run is untouched", mustMarshalStatus(t, internal.JobStatus{Skipped: true}), false},
 		{"final terminal status is untouched", mustMarshalStatus(t, internal.JobStatus{Failed: 1, Final: true}), false},
+		{"malformed final without outcome converges", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, TriggerType: "PUSH"}), true},
 		{"corrupted json is untouched", `{not-json`, false},
 	}
 	for _, tc := range cases {
@@ -401,48 +402,72 @@ func TestConvergePodPhasesRetriesFailedUpdates(t *testing.T) {
 		t.Fatalf("phases after retry = %v", phases)
 	}
 	for uid, phase := range phases {
-		if !internal.IsConvergedPodPhase(phase) {
+		if !internal.IsConvergedPodPhase(phase, "Unknown") {
 			t.Errorf("pod %s still has non-converged phase %q", uid, phase)
 		}
 	}
 }
 
-// TestInterleavedStatusWritesKeepsTerminalOutcome reproduces the P1 review
-// scenario: request A reads active=1, request B derives a terminal failed status
-// from K8s and completes the row, then A's stale write lands last. It evaluates
-// the exact SQL predicate from ConditionalStatusWhere and the production status
-// builders, and asserts the final stored payload.
+// A pod cached as Unknown must still be overwritten when a real terminal
+// outcome is available (e.g. a late final report or recovered K8s Job).
+func TestConvergePodPhasesReplacesUnknownWithTerminalTarget(t *testing.T) {
+	pods := []internal.PipelinePod{{PodUid: "uid-1", PodName: "pod-1", Phase: "Unknown"}}
+	var updated []string
+	convergePodPhases(pods, "Succeeded", func(uid, phase string) error {
+		updated = append(updated, uid+"="+phase)
+		return nil
+	})
+	if len(updated) != 1 || updated[0] != "uid-1=Succeeded" {
+		t.Fatalf("updates = %v, want uid-1=Succeeded", updated)
+	}
+	// Unknown is converged only for an Unknown target.
+	if internal.IsConvergedPodPhase("Unknown", "Succeeded") || !internal.IsConvergedPodPhase("Unknown", "Unknown") {
+		t.Fatal("Unknown phase convergence must depend on the target phase")
+	}
+}
+
+// TestInterleavedStatusWritesKeepsTerminalOutcome reproduces the review
+// scenarios using the production predicates and helpers:
+//   - request A reads active=1, B derives a terminal failed status, A's stale
+//     write lands last and must be rejected;
+//   - a non-final poll or per-step report cannot roll back an Unknown result;
+//   - a late runner final report still overwrites a K8s-derived outcome;
+//   - a malformed final report is rejected at the API boundary.
 func TestInterleavedStatusWritesKeepsTerminalOutcome(t *testing.T) {
-	const name = "neutron-orderservice-build-260917000000-aaaa"
 	activeJob := &batchv1.Job{Status: batchv1.JobStatus{Active: 1}}
 	failedJob := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"triggerType": "PUSH"}},
 		Status: batchv1.JobStatus{
 			Failed: 1,
 			Conditions: []batchv1.JobCondition{{
-				Type: batchv1.JobFailed, Status: v1.ConditionTrue, Reason: "BackoffLimitExceeded",
+				Type:               batchv1.JobFailed,
+				Status:             v1.ConditionTrue,
+				Reason:             "BackoffLimitExceeded",
+				LastTransitionTime: metav1.Time{Time: time.Now().Truncate(time.Second)},
 			}},
 		},
 	}
 
-	query, args := internal.ConditionalStatusWhere(name)
-	if !strings.Contains(query, "COALESCE(status, '') NOT LIKE ?") {
-		t.Fatalf("unexpected conditional update predicate: %s", query)
-	}
-	notFinal := strings.Trim(args[1].(string), "%")
-	notUnknown := strings.Trim(args[2].(string), "%")
-
+	// applyNonFinal / applyDerived / applyFinal mirror the three repository
+	// write paths using the production predicates (the Go equivalents of the
+	// SQL WHERE clauses).
 	var stored string
-	conditionalWrite := func(status internal.JobStatus) bool {
-		if strings.Contains(stored, notFinal) || strings.Contains(stored, notUnknown) {
+	applyNonFinal := func(status internal.JobStatus) bool {
+		if !internal.StatusWriteAllowed(stored) {
 			return false
 		}
-		b, err := json.Marshal(status)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored = string(b)
+		stored = mustMarshalStatus(t, status)
 		return true
+	}
+	applyDerived := func(status internal.JobStatus) bool {
+		if !internal.DerivedTerminalWriteAllowed(stored) {
+			return false
+		}
+		stored = mustMarshalStatus(t, status)
+		return true
+	}
+	applyFinal := func(status internal.JobStatus) {
+		stored = mustMarshalStatus(t, status) // unconditional UpdateJobStatus
 	}
 
 	aStatus := statusFromK8sJob(activeJob)
@@ -453,34 +478,79 @@ func TestInterleavedStatusWritesKeepsTerminalOutcome(t *testing.T) {
 	if !isFinalReport(bStatus) {
 		t.Fatalf("terminal K8s-derived status must be final: %+v", bStatus)
 	}
-	if !conditionalWrite(bStatus) {
-		t.Fatal("terminal write should be accepted")
+
+	// A's poll read active; B derives the terminal outcome and writes it; then
+	// A's stale write is rejected.
+	stored = mustMarshalStatus(t, aStatus)
+	if !applyDerived(bStatus) {
+		t.Fatal("terminal derived write should be accepted over active:1")
 	}
-	if conditionalWrite(aStatus) {
-		t.Fatal("stale active:1 poll must be rejected by the conditional UPDATE")
+	if applyNonFinal(aStatus) {
+		t.Fatal("stale active:1 poll must be rejected")
 	}
-	want, _ := json.Marshal(bStatus)
-	if stored != string(want) {
-		t.Fatalf("final stored status = %s, want %s", stored, want)
+	if stored != mustMarshalStatus(t, bStatus) {
+		t.Fatalf("stored = %s, want %s", stored, mustMarshalStatus(t, bStatus))
 	}
 
-	// An already converged Unknown result is also protected from non-final writes.
+	// A converged Unknown row rejects non-final polls/per-step reports but still
+	// accepts a derived terminal outcome (recovery) and a runner final report.
 	unknownStatus := internal.JobStatus{OutcomeUnknown: true, Description: "Kubernetes Job 已不存在，任务结果未知"}
 	stored = mustMarshalStatus(t, unknownStatus)
-	if conditionalWrite(aStatus) || conditionalWrite(internal.JobStatus{}) {
+	if applyNonFinal(aStatus) || applyNonFinal(internal.JobStatus{}) {
 		t.Fatal("non-final writes must not roll back an OutcomeUnknown row")
 	}
-	if stored != mustMarshalStatus(t, unknownStatus) {
-		t.Fatalf("Unknown status was modified: %s", stored)
+	if !applyDerived(bStatus) || stored != mustMarshalStatus(t, bStatus) {
+		t.Fatal("derived terminal outcome must recover an OutcomeUnknown row")
 	}
 
-	// A late runner final report still wins over the K8s-derived terminal status
-	// because handleReport writes final reports unconditionally.
+	// A runner final report overwrites a K8s-derived outcome.
 	runnerFinal := internal.JobStatus{Failed: 1, Final: true, Description: "step build failed"}
-	runnerBytes := mustMarshalStatus(t, runnerFinal)
-	stored = string(want)
-	stored = runnerBytes // unconditional UpdateJobStatus
-	if stored != runnerBytes || !strings.Contains(stored, `"final":true`) {
-		t.Fatalf("runner final report must remain authoritative: %s", stored)
+	stored = mustMarshalStatus(t, bStatus)
+	applyFinal(runnerFinal)
+	if stored != mustMarshalStatus(t, runnerFinal) {
+		t.Fatalf("runner final report must overwrite derived status: %s", stored)
+	}
+
+	// A malformed final report (no outcome) is rejected before any DB write.
+	malformed := internal.JobStatus{Final: true, Active: 1}
+	if err := validateIncomingReport(&malformed); err == nil {
+		t.Fatal("final report without succeeded/failed must be rejected")
+	}
+	// outcome_unknown is server-derived and stripped from client payloads.
+	clientForged := internal.JobStatus{Failed: 1, Final: true, OutcomeUnknown: true}
+	if err := validateIncomingReport(&clientForged); err != nil {
+		t.Fatalf("valid final report rejected: %v", err)
+	}
+	if clientForged.OutcomeUnknown {
+		t.Fatal("client-supplied outcome_unknown must be cleared")
+	}
+}
+
+func TestTerminalWriteDecision(t *testing.T) {
+	validFinal := internal.JobStatus{Failed: 1, Final: true}
+	active := internal.JobStatus{Active: 1}
+	dbErr := errors.New("database unavailable")
+
+	cases := []struct {
+		name     string
+		updated  bool
+		err      error
+		existing internal.JobStatus
+		wantWrote bool
+		wantReady bool
+	}{
+		{"write error defers notification and completion", false, dbErr, internal.JobStatus{}, false, false},
+		{"write error even with existing final defers until next tick", false, dbErr, validFinal, false, false},
+		{"cas hit notifies and completes", true, nil, internal.JobStatus{}, true, true},
+		{"cas miss with existing valid final completes without notifying", false, nil, validFinal, false, true},
+		{"cas miss without valid final retries", false, nil, active, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wrote, ready := terminalWriteDecision(tc.updated, tc.err, tc.existing)
+			if wrote != tc.wantWrote || ready != tc.wantReady {
+				t.Errorf("terminalWriteDecision = (%v, %v), want (%v, %v)", wrote, ready, tc.wantWrote, tc.wantReady)
+			}
+		})
 	}
 }
