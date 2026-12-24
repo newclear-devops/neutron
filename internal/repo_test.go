@@ -36,26 +36,42 @@ func TestIsStuckJobStatus(t *testing.T) {
 	}
 }
 
-func TestHasFinalStatus(t *testing.T) {
+func TestConditionalStatusWhere(t *testing.T) {
+	query, args := ConditionalStatusWhere("neutron-job-1")
+	wantQuery := "name = ? AND COALESCE(status, '') NOT LIKE ? AND COALESCE(status, '') NOT LIKE ?"
+	if query != wantQuery {
+		t.Fatalf("query = %q, want %q", query, wantQuery)
+	}
+	wantArgs := []interface{}{"neutron-job-1", FinalStatusClause, OutcomeUnknownStatusClause}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("args = %v, want %v", args, wantArgs)
+	}
+	for i := range wantArgs {
+		if args[i] != wantArgs[i] {
+			t.Errorf("args[%d] = %v, want %v", i, args[i], wantArgs[i])
+		}
+	}
+
 	cases := []struct {
 		name   string
 		status string
 		want   bool
 	}{
-		{"empty status", "", false},
-		{"active-only status", mustJSON(t, JobStatus{Active: 1}), false},
-		{"runner final report", mustJSON(t, JobStatus{Succeeded: 1, Final: true}), true},
-		{"reconciler final status", mustJSON(t, JobStatus{Failed: 1, Final: true}), true},
-		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), false},
+		{"empty status", "", true},
+		{"active-only status", mustJSON(t, JobStatus{Active: 1}), true},
+		{"runner final report", mustJSON(t, JobStatus{Succeeded: 1, Final: true}), false},
+		{"reconciler final status", mustJSON(t, JobStatus{Failed: 1, Final: true}), false},
+		{"outcome unknown status", mustJSON(t, JobStatus{OutcomeUnknown: true}), false},
+		{"per-step success without final", mustJSON(t, JobStatus{Succeeded: 1}), true},
 		// A quoted `"final":true` inside Description is escaped in JSON, so the
-		// LIKE clause must not mistake it for the Final key.
-		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), false},
-		{"corrupted status", `{not-json`, false},
+		// LIKE clauses must not mistake it for the Final key.
+		{"escaped text in description", mustJSON(t, JobStatus{Description: `saw "final":true in logs`}), true},
+		{"corrupted status", `{not-json`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hasFinalStatus(tc.status); got != tc.want {
-				t.Errorf("hasFinalStatus(%q) = %v, want %v", tc.status, got, tc.want)
+			if got := StatusWriteAllowed(tc.status); got != tc.want {
+				t.Errorf("StatusWriteAllowed(%q) = %v, want %v", tc.status, got, tc.want)
 			}
 		})
 	}
@@ -118,10 +134,10 @@ func TestNeedsHeal(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "outcome-unknown status is skipped idempotently",
+			name:   "outcome-unknown status still heals a running pod",
 			status: outcomeUnknown,
 			pods:   []PipelinePod{{Phase: "Running"}},
-			want:   false,
+			want:   true,
 		},
 	}
 	for _, tc := range cases {

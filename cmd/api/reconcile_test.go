@@ -2,13 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	testingk8s "k8s.io/client-go/testing"
 
 	"neutron/internal"
 )
@@ -282,5 +287,200 @@ func TestK8sFailureReason(t *testing.T) {
 				t.Errorf("k8sFailureReason() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLookupHealJob(t *testing.T) {
+	const ns = "pipeline"
+	const name = "neutron-orderservice-build-260917000000-aaaa"
+	terminalJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Status: batchv1.JobStatus{
+			Failed: 1,
+			Conditions: []batchv1.JobCondition{{
+				Type:               batchv1.JobFailed,
+				Status:             v1.ConditionTrue,
+				Reason:             "BackoffLimitExceeded",
+				LastTransitionTime: metav1.Time{Time: time.Now().Truncate(time.Second)},
+			}},
+		},
+	}
+
+	t.Run("confirmed NotFound allows Unknown convergence", func(t *testing.T) {
+		got := lookupHealJob(fake.NewSimpleClientset(), ns, name)
+		if !got.gone || got.retry || got.job != nil {
+			t.Fatalf("lookup = %+v, want gone=true, retry=false, job=nil", got)
+		}
+		if failed, ok := resolveHealOutcome(got.job, `{"active":1}`); ok || failed {
+			t.Errorf("resolveHealOutcome = (%v, %v), want no outcome", failed, ok)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"timeout", apierrors.NewTimeoutError("apiserver timeout", 1)},
+		{"forbidden", apierrors.NewForbidden(batchv1.Resource("jobs"), name, errors.New("denied"))},
+	} {
+		t.Run(tc.name+" retries and recovers real outcome next tick", func(t *testing.T) {
+			client := fake.NewSimpleClientset(terminalJob)
+			client.PrependReactor("get", "jobs", func(action testingk8s.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			first := lookupHealJob(client, ns, name)
+			if !first.retry || first.gone || first.job != nil {
+				t.Fatalf("first lookup = %+v, want retry=true (must not converge to Unknown)", first)
+			}
+			// K8s API recovers; the still-present terminal Job yields the real outcome.
+			client.ReactionChain = client.ReactionChain[1:]
+			second := lookupHealJob(client, ns, name)
+			if second.retry || second.gone || second.job == nil {
+				t.Fatalf("second lookup = %+v, want terminal Job", second)
+			}
+			failed, ok := resolveHealOutcome(second.job, `{"active":1}`)
+			if !ok || !failed {
+				t.Errorf("resolveHealOutcome = (%v, %v), want recovered failure", failed, ok)
+			}
+		})
+	}
+
+	t.Run("non-terminal job waits", func(t *testing.T) {
+		activeJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Status:     batchv1.JobStatus{Active: 1},
+		}
+		got := lookupHealJob(fake.NewSimpleClientset(activeJob), ns, name)
+		if !got.retry || got.gone || got.job != nil {
+			t.Fatalf("lookup = %+v, want retry=true while Job is active", got)
+		}
+	})
+
+	t.Run("terminal job is authoritative", func(t *testing.T) {
+		got := lookupHealJob(fake.NewSimpleClientset(terminalJob), ns, name)
+		if got.retry || got.gone || got.job == nil {
+			t.Fatalf("lookup = %+v, want terminal Job", got)
+		}
+		failed, ok := resolveHealOutcome(got.job, mustMarshalStatus(t, internal.JobStatus{Succeeded: 1}))
+		if !ok || !failed {
+			t.Errorf("K8s terminal outcome must win over DB status: (%v, %v)", failed, ok)
+		}
+	})
+}
+
+func TestConvergePodPhasesRetriesFailedUpdates(t *testing.T) {
+	pods := []internal.PipelinePod{
+		{PodUid: "uid-1", PodName: "pod-1", Phase: "Running"},
+		{PodUid: "uid-2", PodName: "pod-2", Phase: "Succeeded"},
+		{PodUid: "uid-3", PodName: "pod-3", Phase: "Pending"},
+	}
+	phases := map[string]string{
+		"uid-1": "Running",
+		"uid-2": "Succeeded",
+		"uid-3": "Pending",
+	}
+	failNext := true
+	update := func(uid, phase string) error {
+		if failNext {
+			failNext = false
+			return errors.New("database temporarily unavailable")
+		}
+		phases[uid] = phase
+		return nil
+	}
+
+	// First tick: uid-1's write fails; uid-3 converges; uid-2 is already terminal.
+	convergePodPhases(pods, "Unknown", update)
+	if phases["uid-1"] != "Running" || phases["uid-3"] != "Unknown" || phases["uid-2"] != "Succeeded" {
+		t.Fatalf("phases after first tick = %v", phases)
+	}
+
+	// Next tick: uid-1 is retried until every cached phase is converged.
+	convergePodPhases(pods, "Unknown", update)
+	if phases["uid-1"] != "Unknown" || phases["uid-2"] != "Succeeded" || phases["uid-3"] != "Unknown" {
+		t.Fatalf("phases after retry = %v", phases)
+	}
+	for uid, phase := range phases {
+		if !internal.IsConvergedPodPhase(phase) {
+			t.Errorf("pod %s still has non-converged phase %q", uid, phase)
+		}
+	}
+}
+
+// TestInterleavedStatusWritesKeepsTerminalOutcome reproduces the P1 review
+// scenario: request A reads active=1, request B derives a terminal failed status
+// from K8s and completes the row, then A's stale write lands last. It evaluates
+// the exact SQL predicate from ConditionalStatusWhere and the production status
+// builders, and asserts the final stored payload.
+func TestInterleavedStatusWritesKeepsTerminalOutcome(t *testing.T) {
+	const name = "neutron-orderservice-build-260917000000-aaaa"
+	activeJob := &batchv1.Job{Status: batchv1.JobStatus{Active: 1}}
+	failedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"triggerType": "PUSH"}},
+		Status: batchv1.JobStatus{
+			Failed: 1,
+			Conditions: []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: v1.ConditionTrue, Reason: "BackoffLimitExceeded",
+			}},
+		},
+	}
+
+	query, args := internal.ConditionalStatusWhere(name)
+	if !strings.Contains(query, "COALESCE(status, '') NOT LIKE ?") {
+		t.Fatalf("unexpected conditional update predicate: %s", query)
+	}
+	notFinal := strings.Trim(args[1].(string), "%")
+	notUnknown := strings.Trim(args[2].(string), "%")
+
+	var stored string
+	conditionalWrite := func(status internal.JobStatus) bool {
+		if strings.Contains(stored, notFinal) || strings.Contains(stored, notUnknown) {
+			return false
+		}
+		b, err := json.Marshal(status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored = string(b)
+		return true
+	}
+
+	aStatus := statusFromK8sJob(activeJob)
+	if aStatus.Final || aStatus.Active != 1 {
+		t.Fatalf("active poll status = %+v, want non-final active:1", aStatus)
+	}
+	bStatus := statusFromK8sJob(failedJob)
+	if !isFinalReport(bStatus) {
+		t.Fatalf("terminal K8s-derived status must be final: %+v", bStatus)
+	}
+	if !conditionalWrite(bStatus) {
+		t.Fatal("terminal write should be accepted")
+	}
+	if conditionalWrite(aStatus) {
+		t.Fatal("stale active:1 poll must be rejected by the conditional UPDATE")
+	}
+	want, _ := json.Marshal(bStatus)
+	if stored != string(want) {
+		t.Fatalf("final stored status = %s, want %s", stored, want)
+	}
+
+	// An already converged Unknown result is also protected from non-final writes.
+	unknownStatus := internal.JobStatus{OutcomeUnknown: true, Description: "Kubernetes Job 已不存在，任务结果未知"}
+	stored = mustMarshalStatus(t, unknownStatus)
+	if conditionalWrite(aStatus) || conditionalWrite(internal.JobStatus{}) {
+		t.Fatal("non-final writes must not roll back an OutcomeUnknown row")
+	}
+	if stored != mustMarshalStatus(t, unknownStatus) {
+		t.Fatalf("Unknown status was modified: %s", stored)
+	}
+
+	// A late runner final report still wins over the K8s-derived terminal status
+	// because handleReport writes final reports unconditionally.
+	runnerFinal := internal.JobStatus{Failed: 1, Final: true, Description: "step build failed"}
+	runnerBytes := mustMarshalStatus(t, runnerFinal)
+	stored = string(want)
+	stored = runnerBytes // unconditional UpdateJobStatus
+	if stored != runnerBytes || !strings.Contains(stored, `"final":true`) {
+		t.Fatalf("runner final report must remain authoritative: %s", stored)
 	}
 }

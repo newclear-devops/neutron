@@ -290,47 +290,30 @@ func (s *Server) handleStatus(c *gin.Context) {
 		return
 	}
 
-	// Derive status from K8s job
-	ann := job.Annotations
-	k8sStatus := internal.JobStatus{
-		WebhookType: ann["sourceType"],
-		TriggerType: ann["triggerType"],
-		RepoUrl:     ann["gitPath"],
-		ProjectUrl:  ann["sourceLink"],
-		SourceUrl:   ann["sourceUrl"],
-	}
-	if job.Status.Active > 0 {
-		k8sStatus.Active = 1
-	}
-	if job.Status.Succeeded > 0 {
-		k8sStatus.Succeeded = 1
-	}
-	if job.Status.Failed > 0 {
-		k8sStatus.Failed = 1
-	}
-	// Don't clobber an already-terminal DB status with a stale K8s read. The
-	// runner's final report (final:true) is authoritative for the outcome; a
-	// status poll racing it can read the K8s Job while it still shows Active>0
-	// and overwrite the terminal succeeded/failed with active:1, leaving the
-	// job stuck as "running" once it is marked completed.
+	// Derive status from K8s job. A terminal K8s Job yields a final status
+	// (same shape as the reconciler's), so a stale concurrent active:1 poll
+	// cannot overwrite it via the conditional write below.
+	k8sStatus := statusFromK8sJob(job)
+	terminal := isTerminalK8sStatus(&job.Status)
+	// Don't clobber an already-settled DB status with a stale K8s read. The
+	// runner's final report (final:true), a reconciler-derived final outcome,
+	// and a converged outcome_unknown result are all authoritative for what
+	// the status page shows; a status poll racing them can read the K8s Job
+	// while it still shows Active>0 and overwrite the outcome with active:1.
 	//
 	// The status is re-read here (rather than trusting dbJob.Status from the
-	// top of this handler) because the runner's final report can land between
-	// the initial read and this write. This is best-effort — the reconciler's
-	// healStuckCompletedJobs is the guarantee that such jobs converge — but it
-	// removes the common race where a poll writes active:1 over a terminal
-	// outcome it simply hadn't observed yet.
-	//
-	// The guard requires Final, matching isFinalReport. Per-step reports also
-	// carry succeeded/failed without Final; treating those as terminal would
-	// freeze a mid-pipeline {succeeded:1} over K8s's active:1 and briefly show
-	// a still-running multi-step job as "succeeded".
+	// top of this handler) because a final report or Unknown convergence can
+	// land between the initial read and this write. This is best-effort — the
+	// conditional UPDATE in UpdateJobStatusIfNotFinal atomically enforces the
+	// same guard, and the reconciler's healStuckCompletedJobs is the guarantee
+	// that such jobs converge.
 	if existing, err := s.repo.GetJobStatus(jobName); err == nil &&
-		existing.Final && (existing.Succeeded > 0 || existing.Failed > 0) {
+		(isFinalReport(existing) || existing.OutcomeUnknown) {
 		k8sStatus = existing
 	}
 	// Update database with derived status, atomically refusing to overwrite a
-	// final terminal outcome that landed after the guard check above.
+	// final terminal outcome or a converged Unknown result that landed after
+	// the guard check above.
 	_, _ = s.repo.UpdateJobStatusIfNotFinal(jobName, k8sStatus)
 
 	// Store pod info in database
@@ -355,7 +338,7 @@ func (s *Server) handleStatus(c *gin.Context) {
 	}
 
 	// If job is completed, mark it in database
-	if job.Status.Succeeded > 0 || job.Status.Failed > 0 {
+	if terminal {
 		_ = s.repo.MarkJobCompleted(jobName)
 	}
 
@@ -464,6 +447,34 @@ func rerunStatusInfo(specJSON string) gin.H {
 // succeeded/failed) must not.
 func isFinalReport(status internal.JobStatus) bool {
 	return status.Final && (status.Succeeded > 0 || status.Failed > 0)
+}
+
+// isTerminalK8sStatus reports whether the K8s Job has reached a terminal state.
+func isTerminalK8sStatus(st *batchv1.JobStatus) bool {
+	return st.Succeeded > 0 || st.Failed > 0
+}
+
+// statusFromK8sJob derives the JobStatus to persist from a K8s Job read. A
+// terminal Job produces a final status (reusing the reconciler's builder so
+// the outcome is protected from stale active:1 polls); a still-active Job
+// produces a non-final status that the conditional write refuses to apply over
+// an already recorded final or outcome_unknown result.
+func statusFromK8sJob(job *batchv1.Job) internal.JobStatus {
+	if isTerminalK8sStatus(&job.Status) {
+		return terminalStatusFromK8sJob(job, job.Status.Succeeded == 0)
+	}
+	ann := job.Annotations
+	status := internal.JobStatus{
+		WebhookType: ann["sourceType"],
+		TriggerType: ann["triggerType"],
+		RepoUrl:     ann["gitPath"],
+		ProjectUrl:  ann["sourceLink"],
+		SourceUrl:   ann["sourceUrl"],
+	}
+	if job.Status.Active > 0 {
+		status.Active = 1
+	}
+	return status
 }
 
 func (s *Server) handleReport(c *gin.Context) {

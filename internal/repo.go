@@ -234,22 +234,43 @@ func (r *Repository) ListUncompletedJobKey(ctx context.Context, projectID, jobKe
 	return jobs, err
 }
 
-// finalStatusClause matches a persisted status carrying the job-level final
-// flag. Go marshals Final as `"final":true`; any literal occurrence inside
-// Description is JSON-escaped to `\"final\":true`, so the LIKE cannot match
-// description text. This mirrors the status-JSON LIKE clauses below.
-const finalStatusClause = `%"final":true%`
+// The status column stores a JSON JobStatus. Go marshals the boolean flags as
+// `"final":true` and `"outcome_unknown":true`; any literal occurrence inside
+// Description is JSON-escaped (`\"final\":true`), so these LIKE patterns cannot
+// match description text. They mirror the status-JSON LIKE clauses below.
+const (
+	FinalStatusClause          = `%"final":true%`
+	OutcomeUnknownStatusClause = `%"outcome_unknown":true%`
+)
 
-// hasFinalStatus is the Go counterpart of finalStatusClause, used by tests to
-// verify which persisted payloads the conditional status write protects.
+// hasFinalStatus / hasOutcomeUnknown are the Go counterparts of the SQL LIKE
+// clauses, used by StatusWriteAllowed and its tests.
 func hasFinalStatus(status string) bool {
 	return strings.Contains(status, `"final":true`)
 }
 
-// UpdateJobStatusIfNotFinal writes a status only when no final terminal outcome
-// has been recorded yet. Status polls (GET /api/status) and per-step runner
-// reports use it so a stale K8s `active:1` read cannot overwrite the runner's
-// final report or the reconciler's terminal status — a read-modify-write race
+func hasOutcomeUnknown(status string) bool {
+	return strings.Contains(status, `"outcome_unknown":true`)
+}
+
+// ConditionalStatusWhere is the predicate used by every non-authoritative
+// status write. It refuses to overwrite either a final terminal outcome
+// (runner report, kill, or reconciler) or an already converged Unknown result.
+func ConditionalStatusWhere(jobName string) (string, []interface{}) {
+	return "name = ? AND COALESCE(status, '') NOT LIKE ? AND COALESCE(status, '') NOT LIKE ?",
+		[]interface{}{jobName, FinalStatusClause, OutcomeUnknownStatusClause}
+}
+
+// StatusWriteAllowed evaluates ConditionalStatusWhere against a persisted
+// status value, for tests that assert the interleaving of concurrent writers.
+func StatusWriteAllowed(current string) bool {
+	return !hasFinalStatus(current) && !hasOutcomeUnknown(current)
+}
+
+// UpdateJobStatusIfNotFinal writes a status only when neither a final terminal
+// outcome nor a converged Unknown result has been recorded yet. Status polls
+// (GET /api/status) and per-step runner reports use it so a stale K8s `active:1`
+// read cannot overwrite an authoritative outcome — a read-modify-write race
 // that left completed=1 rows permanently showing "Running". The conditional
 // UPDATE performs the check atomically in MySQL, closing the TOCTOU window
 // that a GetJobStatus guard alone cannot close.
@@ -258,9 +279,8 @@ func (r *Repository) UpdateJobStatusIfNotFinal(jobName string, status JobStatus)
 	if err != nil {
 		return false, err
 	}
-	res := r.db.Model(&PipelineJob{}).
-		Where("name = ? AND COALESCE(status, '') NOT LIKE ?", jobName, finalStatusClause).
-		Update("status", string(statusBytes))
+	query, args := ConditionalStatusWhere(jobName)
+	res := r.db.Model(&PipelineJob{}).Where(query, args...).Update("status", string(statusBytes))
 	return res.RowsAffected > 0, res.Error
 }
 
@@ -515,16 +535,19 @@ func (r *Repository) ListStuckCompletedJobs(days int) ([]PipelineJob, error) {
 //     page serves DB data only, so the phase would otherwise stay "Running"
 //     forever even though the job succeeded.
 //
-// Rows already converged to OutcomeUnknown are skipped so the heal pass is
-// idempotent and does not rewrite them on every tick.
+// Rows already converged to OutcomeUnknown are not re-healed for their status,
+// but their pods are still checked: an interrupted pod-phase write must be
+// retried on a later tick until every cached phase is converged.
 func needsHeal(statusJSON string, pods []PipelinePod) bool {
-	var status JobStatus
-	if json.Unmarshal([]byte(statusJSON), &status) == nil && status.OutcomeUnknown {
-		return false
-	}
 	if isStuckJobStatus(statusJSON) {
 		return true
 	}
+	return podsNeedHeal(pods)
+}
+
+// podsNeedHeal reports whether any cached pod phase still claims the pod is
+// live (Running/Pending) and therefore needs to be converged by the heal pass.
+func podsNeedHeal(pods []PipelinePod) bool {
 	for _, p := range pods {
 		if !IsConvergedPodPhase(p.Phase) {
 			return true
