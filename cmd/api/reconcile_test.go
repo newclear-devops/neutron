@@ -233,6 +233,8 @@ func TestOutcomeUnknownStatus(t *testing.T) {
 		{"final terminal status is untouched", mustMarshalStatus(t, internal.JobStatus{Failed: 1, Final: true}), false},
 		{"malformed final without outcome converges", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, TriggerType: "PUSH"}), true},
 		{"step success without final converges and clears counters", mustMarshalStatus(t, internal.JobStatus{Succeeded: 1, TriggerType: "PUSH"}), true},
+		{"both-outcomes malformed final converges", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1, Failed: 1, TriggerType: "PUSH"}), true},
+		{"dirty active with valid final outcome is normalized instead of unknown", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, Succeeded: 1}), false},
 		{"corrupted json is untouched", `{not-json`, false},
 	}
 	for _, tc := range cases {
@@ -1011,6 +1013,49 @@ func TestHealStuckCompletedJob(t *testing.T) {
 			},
 		}
 		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Unknown" {
+			t.Fatalf("pod updates = %v, want uid-1=Unknown", podUpdates)
+		}
+	})
+
+	// A dirty historical row carrying both outcomes must not be rejected by
+	// both resolveHealOutcome and outcomeUnknownStatus (which would leave
+	// active=1 forever). It must converge to a clean Unknown row.
+	t.Run("both-outcomes dirty row converges to Unknown after NotFound", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Active: 1, Final: true, Succeeded: 1, Failed: 1}),
+			Pods:   runningPod,
+		}
+		if !internal.NeedsHeal(job.Status, job.Pods) {
+			t.Fatal("dirty both-outcomes row must be selected by NeedsHeal")
+		}
+		lookup := lookupHealJob(fake.NewSimpleClientset(), "pipeline", name)
+		if !lookup.gone || lookup.retry || lookup.job != nil {
+			t.Fatalf("lookup = %+v, want confirmed NotFound", lookup)
+		}
+		var converged internal.JobStatus
+		var podUpdates []string
+		deps := healDeps{
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { t.Fatal("invalid final must not be treated as an outcome"); return false, nil },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { t.Fatal("invalid final must not be normalized"); return false, nil },
+			getJob:          func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			markUnknown: func(dbJob *internal.PipelineJob) {
+				status, ok := outcomeUnknownStatus(dbJob.Status)
+				if !ok {
+					t.Fatal("both-outcomes dirty row must converge to outcome_unknown")
+				}
+				converged = status
+				convergePodPhases(dbJob.Pods, "Unknown", func(uid, phase string) error {
+					podUpdates = append(podUpdates, uid+"="+phase)
+					return nil
+				})
+			},
+		}
+		healStuckCompletedJob(job, lookup, deps)
+		if converged.Active != 0 || converged.Succeeded != 0 || converged.Failed != 0 || converged.Final || !converged.OutcomeUnknown {
+			t.Errorf("converged status = %+v, want clean outcome_unknown with all counters cleared", converged)
+		}
 		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Unknown" {
 			t.Fatalf("pod updates = %v, want uid-1=Unknown", podUpdates)
 		}

@@ -571,15 +571,13 @@ func (s *Server) handleReport(c *gin.Context) {
 	// notification. Per-step reports no longer trigger either — previously
 	// every step's terminal status was mistaken for job completion.
 	if plan.authoritative {
-		// Conditional completion mark: repeated final reports keep the first
-		// completed_at instead of stretching the history Duration.
-		if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
-			log.Printf("report: failed to mark job %s completed: %v", jobName, err)
-		}
 		failed := status.Failed > 0
 		// The atomic first-final-writer result (not a pre-write status snapshot)
 		// decides who sends the one-time notification, so concurrent final
-		// reports and the reconciler cannot double-notify.
+		// reports and the reconciler cannot double-notify. Only that first
+		// writer owns the pod closeout that marks the row completed: releasing
+		// the concurrency placeholder at final-report time would let another
+		// trigger start a second K8s Job while the old one is still Active.
 		if !plan.notify {
 			log.Printf("notify: job %s already had a final outcome, skipping duplicate completion notification", jobName)
 		} else {
@@ -616,6 +614,12 @@ func (s *Server) handleReport(c *gin.Context) {
 							break
 						}
 					}
+				}
+				// Conditional completion mark after pod closeout: preserves the
+				// first completed_at and keeps the concurrency slot occupied
+				// until the old pods/Job have wound down.
+				if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
+					log.Printf("report: failed to mark job %s completed: %v", jobName, err)
 				}
 			}()
 		}

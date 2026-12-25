@@ -86,6 +86,43 @@ func TestFindBlockingJob(t *testing.T) {
 	}
 }
 
+// A final report landing while the K8s Job is still Active must not release
+// the same-job concurrency slot: ListUncompletedJobKey only excludes completed
+// rows, and findBlockingJob checks the K8s Job condition on the candidates.
+// MarkJobCompleted therefore belongs to pod closeout, not the final request.
+func TestFinalReportDoesNotReleaseConcurrencyBeforePodCloseout(t *testing.T) {
+	const name = "neutron-orderservice-build-260917000000-aaaa"
+	activeK8sJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Status:     batchv1.JobStatus{Active: 1},
+	}
+	client := fake.NewSimpleClientset(activeK8sJob)
+
+	finalStatus := mustMarshalStatus(t, internal.JobStatus{Final: true, Succeeded: 1})
+	inFlight := internal.PipelineJob{Name: name, Status: finalStatus, Completed: false}
+	candidates := []internal.PipelineJob{}
+	if !inFlight.Completed {
+		candidates = append(candidates, inFlight) // ListUncompletedJobKey predicate
+	}
+	blocking, err := findBlockingJob(context.Background(), client.BatchV1().Jobs("default"), candidates)
+	if err != nil || blocking != name {
+		t.Fatalf("findBlockingJob = (%q, %v), want %q (final report alone must not release the slot)", blocking, err, name)
+	}
+
+	// Completion is conditional on completed=false so a repeat final report
+	// cannot release the placeholder early.
+	query, args := internal.MarkCompletedWhere(name)
+	if query != "name = ? AND completed = ?" || len(args) != 2 || args[1] != false {
+		t.Fatalf("unexpected completion predicate: %q %v", query, args)
+	}
+	inFlight.Completed = true
+	candidates = nil
+	blocking, err = findBlockingJob(context.Background(), client.BatchV1().Jobs("default"), candidates)
+	if err != nil || blocking != "" {
+		t.Fatalf("findBlockingJob after completion = (%q, %v), want no blocker", blocking, err)
+	}
+}
+
 func jobWithCondition(condition batchv1.JobConditionType, status corev1.ConditionStatus) *batchv1.Job {
 	return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "default"}, Status: batchv1.JobStatus{
 		Conditions: []batchv1.JobCondition{{Type: condition, Status: status}},

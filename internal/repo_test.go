@@ -7,8 +7,8 @@ import (
 )
 
 func TestIsStuckJobStatus(t *testing.T) {
-	terminalSuccess := mustJSON(t, JobStatus{Succeeded: 1})
-	terminalFail := mustJSON(t, JobStatus{Failed: 1})
+	terminalSuccess := mustJSON(t, JobStatus{Final: true, Succeeded: 1})
+	terminalFail := mustJSON(t, JobStatus{Final: true, Failed: 1})
 	active := mustJSON(t, JobStatus{Active: 1})
 	skipped := mustJSON(t, JobStatus{Skipped: true})
 	unknown := mustJSON(t, JobStatus{OutcomeUnknown: true})
@@ -21,13 +21,16 @@ func TestIsStuckJobStatus(t *testing.T) {
 		{"empty status is stuck", "", true},
 		{"active-only status is stuck", active, true},
 		{"zero-value status is stuck", `{}`, true},
-		{"succeeded status is terminal", terminalSuccess, false},
-		{"failed status is terminal", terminalFail, false},
+		{"clean final succeeded is terminal", terminalSuccess, false},
+		{"clean final failed is terminal", terminalFail, false},
 		{"skipped status is not stuck", skipped, false},
 		{"outcome-unknown status is not stuck", unknown, false},
 		{"corrupted non-empty json is not stuck", `{not-json`, false},
 		{"dirty active plus succeeded needs heal", mustJSON(t, JobStatus{Active: 1, Succeeded: 1}), true},
 		{"dirty active plus failed needs heal", mustJSON(t, JobStatus{Active: 1, Failed: 1, Final: true}), true},
+		{"step success without final needs heal", mustJSON(t, JobStatus{Succeeded: 1}), true},
+		{"final with both outcomes needs heal", mustJSON(t, JobStatus{Final: true, Succeeded: 1, Failed: 1}), true},
+		{"final with out-of-range outcome needs heal", mustJSON(t, JobStatus{Final: true, Succeeded: 2}), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,7 +172,8 @@ func TestIsConvergedPodPhase(t *testing.T) {
 }
 
 func TestNeedsHeal(t *testing.T) {
-	terminalSuccess := mustJSON(t, JobStatus{Succeeded: 1})
+	terminalSuccess := mustJSON(t, JobStatus{Final: true, Succeeded: 1})
+	stepSuccess := mustJSON(t, JobStatus{Active: 0, Succeeded: 1, Failed: 0})
 	active := mustJSON(t, JobStatus{Active: 1})
 	outcomeUnknown := mustJSON(t, JobStatus{OutcomeUnknown: true})
 
@@ -241,6 +245,33 @@ func TestNeedsHeal(t *testing.T) {
 			status: mustJSON(t, JobStatus{Active: 1, Succeeded: 1, Final: true}),
 			pods:   []PipelinePod{{Phase: "Succeeded"}},
 			want:   true,
+		},
+		{
+			name:   "step success without final and no pods needs heal",
+			status: stepSuccess,
+			want:   true,
+		},
+		{
+			name:   "step success without final with failed pod needs heal",
+			status: stepSuccess,
+			pods:   []PipelinePod{{Phase: "Failed"}},
+			want:   true,
+		},
+		{
+			name:   "step success without final with succeeded pod needs heal",
+			status: stepSuccess,
+			pods:   []PipelinePod{{Phase: "Succeeded"}},
+			want:   true,
+		},
+		{
+			name:   "dirty active final with no pods needs heal",
+			status: mustJSON(t, JobStatus{Active: 1, Succeeded: 1, Final: true}),
+			want:   true,
+		},
+		{
+			name:   "corrupted status is not healed",
+			status: `{not-json`,
+			want:   false,
 		},
 	}
 	for _, tc := range cases {

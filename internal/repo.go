@@ -663,14 +663,16 @@ func IsOutcomeUnknownStatus(statusJSON string) bool {
 }
 
 // isStuckJobStatus reports whether a persisted status value represents a job
-// that needs the reconciler's heal pass. Both an empty status (the runner never
-// reported anything, e.g. checkout conflict / image pull failure) and a parsed
-// status with no succeeded/failed flag count as stuck. A dirty row carrying both
-// active:1 and a success/failure flag also needs healing so the active flag can
-// be cleared — otherwise the UI keeps showing it as Running. Skipped runs and
-// rows already converged to OutcomeUnknown are not stuck. Corrupted non-empty
-// JSON is not treated as stuck: its outcome is unknowable and not clearly a
-// "running" state.
+// that needs the reconciler's heal pass. It uses the same canonical job-level
+// final criterion as resolveHealOutcome: an empty status, a per-step success/
+// failure without final:true, or a dirty row (active:1, conflicting/out-of-range
+// counters) all need healing, regardless of whether a cached pod exists.
+// Historical rows that stored a K8s-derived outcome without final:true are
+// indistinguishable from step results by design: they are not assumed to be a
+// whole-job success — if the K8s Job is gone they converge to OutcomeUnknown.
+// Skipped runs, clean valid finals, and already-converged Unknown rows are not
+// stuck. Corrupted non-empty JSON is not treated as stuck either: its outcome is
+// unknowable and not clearly a "running" state.
 func isStuckJobStatus(statusJSON string) bool {
 	if statusJSON == "" {
 		return true
@@ -679,8 +681,7 @@ func isStuckJobStatus(statusJSON string) bool {
 	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
 		return false
 	}
-	return !status.Skipped && !status.OutcomeUnknown &&
-		(status.Active > 0 || (status.Succeeded == 0 && status.Failed == 0))
+	return !status.Skipped && !status.OutcomeUnknown && !IsValidFinalStatus(status)
 }
 
 // GetJobProjectId returns only the project_id for a job by name, avoiding the

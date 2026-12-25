@@ -471,11 +471,13 @@ func (s *Server) markOutcomeUnknown(dbJob *internal.PipelineJob) {
 	convergePodPhases(dbJob.Pods, "Unknown", s.repo.UpdatePodStatusIfNotTerminal)
 }
 
-// outcomeUnknownStatus converts a non-terminal status into an explicit
-// outcome-unknown status, preserving descriptive fields. Returns ok=false when
-// there is nothing to converge (corrupted JSON, already unknown, skipped, or a
-// valid final outcome that must not be touched). A malformed "final":true with
-// no succeeded/failed outcome is recoverable.
+// outcomeUnknownStatus converts a status with no authoritative job-level result
+// into an explicit outcome-unknown status, preserving descriptive fields. It
+// shares IsFinalOutcome with resolveHealOutcome, so a malformed final (no
+// outcome, both outcomes, out-of-range counters) converges to Unknown instead
+// of being rejected by both paths and left active forever. Returns ok=false
+// only for corrupted JSON, skipped, already-unknown, or a job-level final
+// outcome (which heal normalizes rather than forgetting).
 func outcomeUnknownStatus(statusJSON string) (internal.JobStatus, bool) {
 	var status internal.JobStatus
 	if statusJSON != "" {
@@ -483,8 +485,7 @@ func outcomeUnknownStatus(statusJSON string) (internal.JobStatus, bool) {
 			return internal.JobStatus{}, false
 		}
 	}
-	if status.Skipped || status.OutcomeUnknown ||
-		(status.Final && (status.Succeeded > 0 || status.Failed > 0)) {
+	if status.Skipped || status.OutcomeUnknown || internal.IsFinalOutcome(status) {
 		return internal.JobStatus{}, false
 	}
 	// Clear all outcome counters and flags: a residual step-level succeeded/failed
