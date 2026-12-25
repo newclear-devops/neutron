@@ -64,8 +64,18 @@ func (s *Server) reconcileOnce() {
 	for _, j := range jobs {
 		k8sJob, err := s.clientSet.BatchV1().Jobs(s.config.Kubernetes.Namespace).Get(context.Background(), j.Name, metav1.GetOptions{})
 		if err != nil {
-			// Deleted or not visible in K8s — leave the row alone; the
-			// running-siblings endpoint already filters these out.
+			// A confirmed NotFound with an already-persisted final outcome is
+			// closed out idempotently: e.g. the API restarted before the async
+			// pod closeout ran, or handleKill wrote final before failing to
+			// mark completed. Never guess an outcome or re-notify; leftover pod
+			// phases are handled by healStuckCompletedJobs.
+			if closeoutMissingJob(j.Status, err) {
+				if _, markErr := s.repo.MarkJobCompleted(j.Name); markErr != nil {
+					log.Printf("reconciler: failed to close completed row %s with final status: %v", j.Name, markErr)
+				} else {
+					log.Printf("reconciler: closed completed row %s with persisted final status (K8s Job gone)", j.Name)
+				}
+			}
 			continue
 		}
 		terminalAt, ok := jobTerminalTime(&k8sJob.Status)
@@ -156,6 +166,21 @@ func terminalWriteDecision(updated bool, err error, existing internal.JobStatus)
 		return true, true
 	}
 	return false, isFinalReport(existing)
+}
+
+// closeoutMissingJob reports whether an uncompleted row whose K8s Job lookup
+// failed can be closed out from its persisted status. Only a confirmed NotFound
+// plus a valid job-level final outcome qualifies: transient K8s API errors and
+// rows carrying only per-step results must never be closed out here.
+func closeoutMissingJob(statusJSON string, k8sErr error) bool {
+	if !apierrors.IsNotFound(k8sErr) {
+		return false
+	}
+	var status internal.JobStatus
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		return false
+	}
+	return isFinalReport(status)
 }
 
 // healStuckCompletedJobs corrects jobs that are marked completed in the DB but

@@ -19,6 +19,7 @@ import (
 	"gorm.io/gorm"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -517,6 +518,58 @@ func statusFromK8sJob(job *batchv1.Job) internal.JobStatus {
 	return status
 }
 
+// jobCloseoutState records the K8s evidence gathered by a final-report
+// closeout poll before it decides whether to release the concurrency slot.
+type jobCloseoutState struct {
+	jobTerminal bool // K8s Job has a Complete/Failed condition (concurrency guard's criterion)
+	jobGone     bool // K8s confirmed Job NotFound
+	podSynced   bool // all cached pods reached a terminal phase or are confirmed gone
+	retry       bool // transient K8s API error: keep the slot for a later attempt
+}
+
+// closeoutReady reports whether MarkJobCompleted may be called. Pod polling
+// exhaustion, an empty cached pod list, or transient Pod/Job errors never
+// release the placeholder: the K8s Job must be terminal by condition (the same
+// criterion findBlockingJob uses) or confirmed NotFound.
+func closeoutReady(state jobCloseoutState) bool {
+	if state.retry {
+		return false
+	}
+	return state.jobTerminal || state.jobGone
+}
+
+// syncFinalPodPhases converges cached pod phases after a final report. A pod
+// NotFound means it is gone (use the runner's reported final phase); other Pod
+// Get errors are transient and must not be mistaken for a terminal phase.
+func syncFinalPodPhases(pods []internal.PipelinePod,
+	getPod func(podName string) (*v1.Pod, error),
+	update func(uid, phase string) error,
+	finalPhase string) (podSynced, retry bool) {
+	podSynced = true
+	for _, pod := range pods {
+		k8sPod, err := getPod(pod.PodName)
+		switch {
+		case apierrors.IsNotFound(err):
+			if err := update(pod.PodUid, finalPhase); err != nil {
+				log.Printf("report: failed to converge gone pod %s: %v", pod.PodName, err)
+			}
+		case err != nil:
+			log.Printf("report: failed to inspect pod %s during closeout, will retry: %v", pod.PodName, err)
+			podSynced, retry = false, true
+		default:
+			phase := string(k8sPod.Status.Phase)
+			if phase == "Succeeded" || phase == "Failed" {
+				if err := update(pod.PodUid, phase); err != nil {
+					log.Printf("report: failed to converge pod %s: %v", pod.PodName, err)
+				}
+			} else {
+				podSynced = false
+			}
+		}
+	}
+	return podSynced, retry
+}
+
 func (s *Server) handleReport(c *gin.Context) {
 	jobName := c.Param("jobName")
 	var status internal.JobStatus
@@ -591,36 +644,41 @@ func (s *Server) handleReport(c *gin.Context) {
 				finalPhase = "Failed"
 			}
 			go func() {
-				// Retry until pod reaches terminal phase or is gone
 				for i := 0; i < 5; i++ {
 					time.Sleep(2 * time.Second)
-					if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
-						allSynced := true
-						for _, pod := range dbJob.Pods {
-							k8sPod, err := s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), pod.PodName, metav1.GetOptions{})
-							if err != nil {
-								// Pod gone — use runner's reported phase
-								_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, finalPhase)
-								continue
-							}
-							phase := string(k8sPod.Status.Phase)
-							if phase == "Succeeded" || phase == "Failed" {
-								_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, phase)
-							} else {
-								allSynced = false
-							}
-						}
-						if allSynced {
-							break
-						}
+					dbJob, err := s.repo.GetJobByName(jobName)
+					if err != nil {
+						continue
 					}
+					podSynced, podRetry := syncFinalPodPhases(dbJob.Pods,
+						func(podName string) (*v1.Pod, error) {
+							return s.clientSet.CoreV1().Pods(s.config.Kubernetes.Namespace).Get(context.Background(), podName, metav1.GetOptions{})
+						},
+						s.repo.UpdatePodStatusIfNotTerminal,
+						finalPhase)
+					k8sJob, err := s.clientSet.BatchV1().Jobs(s.config.Kubernetes.Namespace).Get(context.Background(), jobName, metav1.GetOptions{})
+					state := jobCloseoutState{podSynced: podSynced, retry: podRetry}
+					switch {
+					case apierrors.IsNotFound(err):
+						state.jobGone = true
+					case err != nil:
+						log.Printf("report: failed to inspect K8s Job %s during closeout, will retry: %v", jobName, err)
+						state.retry = true
+					default:
+						state.jobTerminal = isTerminalJob(k8sJob)
+					}
+					if !closeoutReady(state) {
+						continue
+					}
+					// Conditional completion mark once the concurrency guard's
+					// condition (or a confirmed Job NotFound) allows releasing
+					// the slot; preserves the first completed_at.
+					if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
+						log.Printf("report: failed to mark job %s completed: %v", jobName, err)
+					}
+					return
 				}
-				// Conditional completion mark after pod closeout: preserves the
-				// first completed_at and keeps the concurrency slot occupied
-				// until the old pods/Job have wound down.
-				if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
-					log.Printf("report: failed to mark job %s completed: %v", jobName, err)
-				}
+				log.Printf("report: closeout for %s deferred (K8s Job still non-terminal or unavailable)", jobName)
 			}()
 		}
 	}

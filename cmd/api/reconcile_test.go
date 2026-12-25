@@ -1090,3 +1090,119 @@ func TestTerminalWriteDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseoutReady(t *testing.T) {
+	cases := []struct {
+		name  string
+		state jobCloseoutState
+		want  bool
+	}{
+		{"polling exhausted with active job", jobCloseoutState{podSynced: false}, false},
+		{"no cached pods with active job", jobCloseoutState{podSynced: true}, false},
+		{"pod get timeout with active job", jobCloseoutState{podSynced: false, retry: true}, false},
+		{"job get error", jobCloseoutState{retry: true}, false},
+		{"terminal job condition releases even with running pod", jobCloseoutState{podSynced: false, jobTerminal: true}, true},
+		{"confirmed job gone releases", jobCloseoutState{podSynced: false, jobGone: true}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := closeoutReady(tc.state); got != tc.want {
+				t.Errorf("closeoutReady(%+v) = %v, want %v", tc.state, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSyncFinalPodPhases(t *testing.T) {
+	pods := []internal.PipelinePod{{PodUid: "uid-1", PodName: "pod-1"}}
+
+	t.Run("pod NotFound uses runner final phase", func(t *testing.T) {
+		var updates []string
+		synced, retry := syncFinalPodPhases(pods,
+			func(string) (*v1.Pod, error) { return nil, apierrors.NewNotFound(v1.Resource("pods"), "pod-1") },
+			func(uid, phase string) error { updates = append(updates, uid+"="+phase); return nil },
+			"Failed")
+		if !synced || retry || len(updates) != 1 || updates[0] != "uid-1=Failed" {
+			t.Fatalf("(synced=%v retry=%v updates=%v), want (true, false, [uid-1=Failed])", synced, retry, updates)
+		}
+	})
+
+	t.Run("pod Get timeout does not guess a phase", func(t *testing.T) {
+		var updates []string
+		synced, retry := syncFinalPodPhases(pods,
+			func(string) (*v1.Pod, error) { return nil, apierrors.NewTimeoutError("apiserver timeout", 1) },
+			func(uid, phase string) error { updates = append(updates, uid+"="+phase); return nil },
+			"Failed")
+		if synced || !retry || len(updates) != 0 {
+			t.Fatalf("(synced=%v retry=%v updates=%v), want (false, true, [])", synced, retry, updates)
+		}
+	})
+
+	t.Run("running pod stays unsynced without retry", func(t *testing.T) {
+		var updates []string
+		synced, retry := syncFinalPodPhases(pods,
+			func(string) (*v1.Pod, error) { return &v1.Pod{Status: v1.PodStatus{Phase: v1.PodRunning}}, nil },
+			func(uid, phase string) error { updates = append(updates, uid+"="+phase); return nil },
+			"Failed")
+		if synced || retry || len(updates) != 0 {
+			t.Fatalf("(synced=%v retry=%v updates=%v), want (false, false, [])", synced, retry, updates)
+		}
+	})
+
+	t.Run("terminal pod phase is written as observed", func(t *testing.T) {
+		var updates []string
+		synced, retry := syncFinalPodPhases(pods,
+			func(string) (*v1.Pod, error) { return &v1.Pod{Status: v1.PodStatus{Phase: v1.PodSucceeded}}, nil },
+			func(uid, phase string) error { updates = append(updates, uid+"="+phase); return nil },
+			"Failed")
+		if !synced || retry || len(updates) != 1 || updates[0] != "uid-1=Succeeded" {
+			t.Fatalf("(synced=%v retry=%v updates=%v), want (true, false, [uid-1=Succeeded])", synced, retry, updates)
+		}
+	})
+}
+
+func TestCloseoutMissingJob(t *testing.T) {
+	notFound := apierrors.NewNotFound(batchv1.Resource("jobs"), "neutron-job-1")
+	timeout := apierrors.NewTimeoutError("apiserver timeout", 1)
+	validFinal := mustMarshalStatus(t, internal.JobStatus{Final: true, Succeeded: 1})
+
+	cases := []struct {
+		name   string
+		status string
+		err    error
+		want   bool
+	}{
+		{"NotFound with valid final closes out", validFinal, notFound, true},
+		{"timeout with valid final retries", validFinal, timeout, false},
+		{"nil error does not use this branch", validFinal, nil, false},
+		{"NotFound with step-only result does not close out", mustMarshalStatus(t, internal.JobStatus{Succeeded: 1}), notFound, false},
+		{"NotFound with empty status does not close out", "", notFound, false},
+		{"NotFound with corrupted status does not close out", `{not-json`, notFound, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := closeoutMissingJob(tc.status, tc.err); got != tc.want {
+				t.Errorf("closeoutMissingJob(%q, %v) = %v, want %v", tc.status, tc.err, got, tc.want)
+			}
+		})
+	}
+
+	// The restart sequence: final persisted, API died before async closeout,
+	// K8s Job then deleted. Repeated reconciler ticks close the row once and
+	// never refresh completed_at.
+	t.Run("repeated ticks preserve first completed_at", func(t *testing.T) {
+		db := &fakeCompletionStore{}
+		var first time.Time
+		for i := 0; i < 3; i++ {
+			if !closeoutMissingJob(validFinal, notFound) {
+				t.Fatalf("tick %d should close out the row", i)
+			}
+			db.markCompleted()
+			if i == 0 {
+				first = db.completedAt
+			} else if !db.completedAt.Equal(first) {
+				t.Fatalf("tick %d refreshed completed_at: %v -> %v", i, first, db.completedAt)
+			}
+		}
+	})
+}
