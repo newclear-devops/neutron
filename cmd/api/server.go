@@ -461,26 +461,36 @@ func validateIncomingReport(status *internal.JobStatus) error {
 }
 
 // incomingReportPlan describes how a validated report is persisted and whether
-// it may trigger completion notification and pod polling.
+// it owns the one-time completion notification.
 type incomingReportPlan struct {
-	authoritative bool // final report: unconditional UpdateJobStatus
-	notify        bool // first final outcome: notify and start pod polling
+	authoritative bool // final report: may overwrite an existing derived outcome
+	notify        bool // first writer of a valid final outcome: send notification
 }
 
-// persistIncomingReport routes one validated report to the right write path and
-// returns its plan. Final reports are authoritative and overwrite an existing
-// K8s-derived outcome; they notify only when the row did not already hold a
-// valid final outcome (runner retry or reconciler closeout). Per-step reports
-// write conditionally so they cannot roll back a terminal outcome.
-func persistIncomingReport(status internal.JobStatus, existing internal.JobStatus, existingErr error,
+// persistIncomingReport routes one validated report to the right write path.
+// Final reports first attempt a conditional write that only succeeds when no
+// valid final outcome exists (runner final report, reconciler closeout, or a
+// concurrent final request). That atomic first-writer result decides who
+// notifies; on a miss the authoritative runner final still overwrites a
+// K8s-derived status without a second notification. Per-step reports write
+// conditionally so they cannot roll back a terminal outcome.
+func persistIncomingReport(status internal.JobStatus,
+	writeIfNoFinal func(internal.JobStatus) (bool, error),
 	writeAuthoritative func(internal.JobStatus) error,
 	writeConditional func(internal.JobStatus) error) (incomingReportPlan, error) {
 	if isFinalReport(status) {
-		plan := incomingReportPlan{
-			authoritative: true,
-			notify:        existingErr != nil || !isFinalReport(existing),
+		first, err := writeIfNoFinal(status)
+		if err != nil {
+			return incomingReportPlan{authoritative: true}, err
 		}
-		return plan, writeAuthoritative(status)
+		if !first {
+			// A valid final outcome already exists: overwrite it so the runner's
+			// authoritative result and description win, but do not notify twice.
+			if err := writeAuthoritative(status); err != nil {
+				return incomingReportPlan{authoritative: true}, err
+			}
+		}
+		return incomingReportPlan{authoritative: true, notify: first}, nil
 	}
 	return incomingReportPlan{}, writeConditional(status)
 }
@@ -518,13 +528,11 @@ func (s *Server) handleReport(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	// Load the previous status once: it supplies SourceUrl for reports that
-	// omit it and lets the final-report path detect a duplicate final outcome
-	// (runner retry or a reconciler-derived outcome) so it does not notify twice.
-	oldStatus, oldErr := s.repo.GetJobStatus(jobName)
 	// Preserve existing SourceUrl from DB if not provided in report (runners don't send it)
-	if status.SourceUrl == "" && oldErr == nil {
-		status.SourceUrl = oldStatus.SourceUrl
+	if status.SourceUrl == "" {
+		if oldStatus, err := s.repo.GetJobStatus(jobName); err == nil {
+			status.SourceUrl = oldStatus.SourceUrl
+		}
 	}
 	// Fallback: load SourceUrl from K8s Job annotations if still empty
 	if status.SourceUrl == "" {
@@ -537,7 +545,8 @@ func (s *Server) handleReport(c *gin.Context) {
 	// Per-step reports must not overwrite a final terminal outcome (runner
 	// final report, kill, or reconciler); the final report itself writes
 	// unconditionally because it is authoritative.
-	plan, statusErr := persistIncomingReport(status, oldStatus, oldErr,
+	plan, statusErr := persistIncomingReport(status,
+		func(st internal.JobStatus) (bool, error) { return s.repo.WriteFinalStatusIfNoFinal(jobName, st) },
 		func(st internal.JobStatus) error { return s.repo.UpdateJobStatus(jobName, st) },
 		func(st internal.JobStatus) error {
 			_, err := s.repo.UpdateJobStatusIfNotFinal(jobName, st)
@@ -562,15 +571,17 @@ func (s *Server) handleReport(c *gin.Context) {
 	// notification. Per-step reports no longer trigger either — previously
 	// every step's terminal status was mistaken for job completion.
 	if plan.authoritative {
+		// Conditional completion mark: repeated final reports keep the first
+		// completed_at instead of stretching the history Duration.
+		if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
+			log.Printf("report: failed to mark job %s completed: %v", jobName, err)
+		}
 		failed := status.Failed > 0
-		// A completion notification is only sent for the first final outcome.
-		// A late runner final report still overwrites a derived status (so the
-		// runner's outcome and description win), but when the row already had a
-		// final outcome — a runner retry or reconciler closeout — it must not
-		// notify again or start a second pod-polling goroutine.
+		// The atomic first-final-writer result (not a pre-write status snapshot)
+		// decides who sends the one-time notification, so concurrent final
+		// reports and the reconciler cannot double-notify.
 		if !plan.notify {
 			log.Printf("notify: job %s already had a final outcome, skipping duplicate completion notification", jobName)
-			_ = s.repo.MarkJobCompleted(jobName)
 		} else {
 			if dbJob, err := s.repo.GetJobByName(jobName); err == nil {
 				s.notifyJobCompleted(dbJob, failed, status.Description)
@@ -606,7 +617,6 @@ func (s *Server) handleReport(c *gin.Context) {
 						}
 					}
 				}
-				_ = s.repo.MarkJobCompleted(jobName)
 			}()
 		}
 	}

@@ -137,6 +137,16 @@ func TestConditionalStatusWhere(t *testing.T) {
 	}
 }
 
+func TestMarkCompletedWhere(t *testing.T) {
+	query, args := MarkCompletedWhere("neutron-job-1")
+	if query != "name = ? AND completed = ?" {
+		t.Fatalf("query = %q, want first-completion predicate", query)
+	}
+	if len(args) != 2 || args[0] != "neutron-job-1" || args[1] != false {
+		t.Fatalf("args = %v, want [neutron-job-1 false]", args)
+	}
+}
+
 func TestIsConvergedPodPhase(t *testing.T) {
 	cases := []struct {
 		phase  string
@@ -407,6 +417,13 @@ func TestFinalStatusSQLEvaluatesLikeGoContract(t *testing.T) {
 		{OutcomeUnknown: true},
 		{Skipped: true},
 		{Description: `saw "final":true and "succeeded":1`},
+	}
+	// Full cross-product from the review: with active=0, final=true, any
+	// (succeeded, failed) combination other than (1,0)/(0,1) must be invalid.
+	for _, s := range []int{-1, 0, 1, 2} {
+		for _, f := range []int{-1, 0, 1, 2} {
+			statuses = append(statuses, JobStatus{Final: true, Active: 0, Succeeded: s, Failed: f})
+		}
 	}
 	payloads := []string{"", "{}", `{not-json`}
 	for _, st := range statuses {

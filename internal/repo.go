@@ -245,44 +245,49 @@ const (
 	ActiveZeroStatusClause     = `%"active":0%`
 )
 
-// IsValidFinalStatus is the single canonical definition of a job-level terminal
-// outcome shared by Go-side checks and mirrored by validFinalWhereArgs:
-// final:true, active:0, exactly one of (succeeded:1, failed:0) or
-// (succeeded:0, failed:1), and neither skipped nor outcome_unknown. All writers
-// (runner final report, kill, reconciler, concurrency guard) conform to it.
-func IsValidFinalStatus(status JobStatus) bool {
-	if !status.Final || status.Skipped || status.OutcomeUnknown || status.Active != 0 {
+// IsFinalOutcome reports whether a status carries a job-level terminal outcome
+// (final:true with exactly one of succeeded:1 / failed:1), even if a stale
+// active:1 flag still needs clearing. It distinguishes a real job-level result
+// from a per-step succeeded/failed report when the K8s Job is gone.
+func IsFinalOutcome(status JobStatus) bool {
+	if !status.Final || status.Skipped || status.OutcomeUnknown {
 		return false
 	}
 	return (status.Succeeded == 1 && status.Failed == 0) ||
 		(status.Succeeded == 0 && status.Failed == 1)
 }
 
-// flagLikePatterns returns anchored LIKE patterns for `"flag":1`, so a
-// multi-digit value starting with 1 cannot match.
-func flagLikePatterns(flag string) [2]string {
-	return [2]string{`%"` + flag + `":1,%`, `%"` + flag + `":1}%`}
+// IsValidFinalStatus is the single canonical definition of a clean job-level
+// terminal outcome shared by Go-side checks and mirrored by validFinalWhereArgs:
+// IsFinalOutcome plus active:0. All writers (runner final report, kill,
+// reconciler, concurrency guard) conform to it.
+func IsValidFinalStatus(status JobStatus) bool {
+	return status.Active == 0 && IsFinalOutcome(status)
+}
+
+// flagLikePatterns returns anchored LIKE patterns for `"flag":value`, so a
+// multi-digit number sharing a prefix cannot match.
+func flagLikePatterns(flag, value string) [2]string {
+	return [2]string{`%"` + flag + `":` + value + `,%`, `%"` + flag + `":` + value + `}%`}
 }
 
 // validFinalWhereArgs builds the SQL predicate (and its args) matching a
 // persisted status that satisfies IsValidFinalStatus: final:true, active:0
 // (present because every persisted status is a marshaled JobStatus), no
-// skipped/outcome_unknown flag, and an anchored 1 on exactly one of
-// succeeded/failed. A malformed "final":true without a valid outcome (e.g.
-// from an old client) does not match and must stay recoverable.
+// skipped/outcome_unknown flag, and exactly one of (succeeded:1, failed:0) or
+// (succeeded:0, failed:1) — the other counter must be explicitly 0, so dirty
+// historical rows like succeeded:1,failed:2 are not mistaken for valid finals.
 func validFinalWhereArgs() (string, []interface{}) {
-	s := flagLikePatterns("succeeded")
-	f := flagLikePatterns("failed")
+	s1, f0 := flagLikePatterns("succeeded", "1"), flagLikePatterns("failed", "0")
+	f1, s0 := flagLikePatterns("failed", "1"), flagLikePatterns("succeeded", "0")
 	return "(COALESCE(status, '') LIKE ? AND COALESCE(status, '') LIKE ? AND " +
 			"COALESCE(status, '') NOT LIKE ? AND COALESCE(status, '') NOT LIKE ? AND " +
-			"(" +
-			"(COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND NOT (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) OR " +
-			"(COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND NOT (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?)" +
-			"))",
+			"((COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) OR " +
+			"(COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?) AND (COALESCE(status, '') LIKE ? OR COALESCE(status, '') LIKE ?)))",
 		[]interface{}{
 			FinalStatusClause, ActiveZeroStatusClause, SkippedStatusClause, OutcomeUnknownStatusClause,
-			s[0], s[1], f[0], f[1],
-			f[0], f[1], s[0], s[1],
+			s1[0], s1[1], f0[0], f0[1],
+			f1[0], f1[1], s0[0], s0[1],
 		}
 }
 
@@ -546,7 +551,7 @@ func statusSearchClause(word string) (string, bool) {
 // ":10", ":11", … should that ever change, so the digit is anchored to the
 // JSON separator that necessarily follows it (a "," or the closing "}").
 func flagClause(flag string) string {
-	patterns := flagLikePatterns(flag)
+	patterns := flagLikePatterns(flag, "1")
 	return `(status LIKE '` + patterns[0] + `' OR status LIKE '` + patterns[1] + `')`
 }
 
@@ -716,13 +721,35 @@ func (r *Repository) UpdatePodStatusIfNotTerminal(podUid string, phase string) e
 		Update("phase", phase).Error
 }
 
-func (r *Repository) MarkJobCompleted(jobName string) error {
+// MarkCompletedWhere is the atomic first-completion predicate: only the call
+// that flips completed=false→true may set completed_at and own the one-time
+// completion notification. Repeated calls leave the original completion time
+// intact so history Duration does not drift.
+func MarkCompletedWhere(jobName string) (string, []interface{}) {
+	return "name = ? AND completed = ?", []interface{}{jobName, false}
+}
+
+// MarkJobCompleted marks a job completed once and reports whether this call
+// performed the transition (used to gate the one-time completion notification).
+func (r *Repository) MarkJobCompleted(jobName string) (bool, error) {
 	now := time.Now()
-	return r.db.Model(&PipelineJob{}).Where("name = ?", jobName).
+	query, args := MarkCompletedWhere(jobName)
+	res := r.db.Model(&PipelineJob{}).Where(query, args...).
 		Updates(map[string]interface{}{
 			"completed":    true,
 			"completed_at": now,
-		}).Error
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
+// WriteFinalStatusIfNoFinal atomically writes an authoritative final status
+// only when no valid final outcome is persisted yet. The returned bool tells
+// whether this caller was the first to record a valid final outcome — i.e.
+// whether it owns the one-time completion notification. On a miss, the caller
+// must still use UpdateJobStatus to overwrite a K8s-derived outcome (so a late
+// runner final report wins) without notifying again.
+func (r *Repository) WriteFinalStatusIfNoFinal(jobName string, status JobStatus) (bool, error) {
+	return r.UpdateDerivedTerminalStatus(jobName, status)
 }
 
 func (r *Repository) SetJobReportUrl(jobName string, reportUrl string) error {

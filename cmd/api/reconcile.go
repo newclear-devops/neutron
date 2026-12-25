@@ -88,7 +88,10 @@ func (s *Server) reconcileOnce() {
 			if !ready {
 				continue
 			}
-			_ = s.repo.MarkJobCompleted(j.Name)
+			if _, err := s.repo.MarkJobCompleted(j.Name); err != nil {
+				log.Printf("reconciler: failed to mark stale job %s completed, will retry: %v", j.Name, err)
+				continue
+			}
 			if wrote {
 				s.convergeCompletedPods(j.Name, failed)
 			}
@@ -102,12 +105,15 @@ func (s *Server) reconcileOnce() {
 		if !ready {
 			continue
 		}
-		// Only notify when this call wrote the terminal status; a CAS miss
-		// means a runner final report (or an earlier reconcile) already did.
+		// Only notify when this call wrote the first valid final status; a CAS
+		// miss means a runner final report (or an earlier reconcile) already
+		// owned the notification. Marking completed preserves completed_at.
 		if wrote {
 			s.notifyJobCompleted(&j, failed, reason)
 		}
-		_ = s.repo.MarkJobCompleted(j.Name)
+		if _, err := s.repo.MarkJobCompleted(j.Name); err != nil {
+			log.Printf("reconciler: failed to mark job %s completed: %v", j.Name, err)
+		}
 		if wrote {
 			s.convergeCompletedPods(j.Name, failed)
 		}
@@ -347,8 +353,10 @@ func lookupHealJob(client kubernetes.Interface, namespace, name string) healJobL
 
 // resolveHealOutcome decides the terminal outcome for a stuck completed job.
 // k8sJob is non-nil only when the K8s Job is confirmed terminal; when nil (the
-// K8s Job is confirmed gone), the persisted status JSON is consulted. Returns
-// ok=false when no terminal outcome can be derived from either source.
+// K8s Job is confirmed gone), only a job-level final outcome (final:true with
+// exactly one of succeeded:1 / failed:1) in the persisted status is accepted —
+// a per-step succeeded/failed report must not be solidified as the whole
+// pipeline's result. Returns ok=false when no authoritative outcome exists.
 func resolveHealOutcome(k8sJob *batchv1.Job, statusJSON string) (failed bool, ok bool) {
 	if k8sJob != nil {
 		return k8sJob.Status.Succeeded == 0, true
@@ -357,10 +365,10 @@ func resolveHealOutcome(k8sJob *batchv1.Job, statusJSON string) (failed bool, ok
 	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
 		return false, false
 	}
-	if status.Succeeded == 0 && status.Failed == 0 {
+	if !internal.IsFinalOutcome(status) {
 		return false, false
 	}
-	return status.Failed > 0, true
+	return status.Failed == 1, true
 }
 
 // convergeCompletedPods writes terminal pod phases for a job the reconciler
@@ -479,7 +487,11 @@ func outcomeUnknownStatus(statusJSON string) (internal.JobStatus, bool) {
 		(status.Final && (status.Succeeded > 0 || status.Failed > 0)) {
 		return internal.JobStatus{}, false
 	}
+	// Clear all outcome counters and flags: a residual step-level succeeded/failed
+	// must not keep showing up in the UI or in status searches as a job outcome.
 	status.Active = 0
+	status.Succeeded = 0
+	status.Failed = 0
 	// Drop a malformed final flag: an Unknown row must not look final, and its
 	// only protection should be outcome_unknown.
 	status.Final = false

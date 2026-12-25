@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -70,8 +71,15 @@ func (s *Server) handleKill(c *gin.Context) {
 	for _, pod := range dbJob.Pods {
 		_ = s.repo.UpdatePodStatusIfNotTerminal(pod.PodUid, "Failed")
 	}
-	_ = s.repo.MarkJobCompleted(jobName)
-	s.notifyJobCompleted(dbJob, true, status.Description)
+	// Conditional completion mark preserves the first completed_at; notify only
+	// when this kill wrote the first valid final outcome (a runner final report
+	// may be closing the row out concurrently).
+	if _, err := s.repo.MarkJobCompleted(jobName); err != nil {
+		log.Printf("kill: failed to mark job %s completed: %v", jobName, err)
+	}
+	if updated {
+		s.notifyJobCompleted(dbJob, true, status.Description)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true, "job_name": jobName})
 }

@@ -139,6 +139,27 @@ func TestResolveHealOutcome(t *testing.T) {
 			status: `{not-json`,
 			wantOK: false,
 		},
+		{
+			name:   "k8s job gone, step success without final is not a job outcome",
+			status: `{"active":0,"succeeded":1,"failed":0}`,
+			wantOK: false,
+		},
+		{
+			name:     "k8s job gone, dirty active with final success is normalizable",
+			status:   `{"active":1,"succeeded":1,"failed":0,"final":true}`,
+			wantOK:   true,
+			wantFail: false,
+		},
+		{
+			name:   "k8s job gone, final with both outcomes is invalid",
+			status: `{"active":0,"succeeded":1,"failed":1,"final":true}`,
+			wantOK: false,
+		},
+		{
+			name:   "k8s job gone, final with out-of-range success is invalid",
+			status: `{"active":0,"succeeded":2,"failed":0,"final":true}`,
+			wantOK: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,6 +232,7 @@ func TestOutcomeUnknownStatus(t *testing.T) {
 		{"skipped run is untouched", mustMarshalStatus(t, internal.JobStatus{Skipped: true}), false},
 		{"final terminal status is untouched", mustMarshalStatus(t, internal.JobStatus{Failed: 1, Final: true}), false},
 		{"malformed final without outcome converges", mustMarshalStatus(t, internal.JobStatus{Final: true, Active: 1, TriggerType: "PUSH"}), true},
+		{"step success without final converges and clears counters", mustMarshalStatus(t, internal.JobStatus{Succeeded: 1, TriggerType: "PUSH"}), true},
 		{"corrupted json is untouched", `{not-json`, false},
 	}
 	for _, tc := range cases {
@@ -526,30 +548,62 @@ func TestInterleavedStatusWritesKeepsTerminalOutcome(t *testing.T) {
 	}
 }
 
+// fakeCompletionStore models the atomic conditional writes used by
+// WriteFinalStatusIfNoFinal / UpdateJobStatusIfNotFinal / MarkJobCompleted,
+// including preserving the first completed_at.
+type fakeCompletionStore struct {
+	status      string
+	completed   bool
+	completedAt time.Time
+}
+
+func (f *fakeCompletionStore) writeIfNoFinal(status internal.JobStatus) (bool, error) {
+	if !internal.DerivedTerminalWriteAllowed(f.status) {
+		return false, nil
+	}
+	b, err := json.Marshal(status)
+	if err != nil {
+		return false, err
+	}
+	f.status = string(b)
+	return true, nil
+}
+
+func (f *fakeCompletionStore) writeAuthoritative(status internal.JobStatus) error {
+	b, err := json.Marshal(status)
+	if err != nil {
+		return err
+	}
+	f.status = string(b)
+	return nil
+}
+
+func (f *fakeCompletionStore) markCompleted() bool {
+	if f.completed {
+		return false
+	}
+	f.completed = true
+	f.completedAt = time.Now()
+	return true
+}
+
 // TestIncomingReportThroughProductionBranch routes reports through the same
-// persistIncomingReport helper handleReport uses, with writers that apply the
-// production write predicates. It verifies a late runner final overwrites a
-// K8s-derived outcome without a duplicate notification and that a later step
-// report cannot roll the final status back.
+// persistIncomingReport helper handleReport uses, with a store modeling the
+// production conditional final-write predicates. It verifies a late runner
+// final overwrites a reconciler-derived outcome without a duplicate
+// notification or completed_at refresh, and that a later step report cannot
+// roll the final status back.
 func TestIncomingReportThroughProductionBranch(t *testing.T) {
-	var stored string
+	db := &fakeCompletionStore{}
 	applyReport := func(status internal.JobStatus) (incomingReportPlan, error) {
-		var existing internal.JobStatus
-		existingErr := errors.New("no existing row")
-		if stored != "" {
-			existingErr = json.Unmarshal([]byte(stored), &existing)
-		}
-		return persistIncomingReport(status, existing, existingErr,
+		return persistIncomingReport(status,
+			func(st internal.JobStatus) (bool, error) { return db.writeIfNoFinal(st) },
+			func(st internal.JobStatus) error { return db.writeAuthoritative(st) },
 			func(st internal.JobStatus) error {
-				stored = mustMarshalStatus(t, st)
-				return nil
-			},
-			func(st internal.JobStatus) error {
-				if !internal.StatusWriteAllowed(stored) {
+				if !internal.StatusWriteAllowed(db.status) {
 					return errors.New("conditional update matched no row")
 				}
-				stored = mustMarshalStatus(t, st)
-				return nil
+				return db.writeAuthoritative(st)
 			})
 	}
 
@@ -562,20 +616,26 @@ func TestIncomingReportThroughProductionBranch(t *testing.T) {
 			LastTransitionTime: metav1.Time{Time: time.Now().Truncate(time.Second)},
 		}},
 	}})
-	plan, err := applyReport(derived)
-	if err != nil || !plan.authoritative || !plan.notify {
-		t.Fatalf("first derived final: plan=%+v err=%v, want authoritative+notify", plan, err)
+	// Reconciler writes the derived final status and wins the completion claim.
+	db.status = mustMarshalStatus(t, derived)
+	if !db.markCompleted() {
+		t.Fatal("reconciler should win the first completion claim")
 	}
+	firstCompletedAt := db.completedAt
 
-	// A late runner final must still overwrite the derived failure, but it must
-	// not trigger a second completion notification.
+	// A late runner final must still overwrite the derived failure (with a
+	// stale pre-write active snapshot), but it must not notify again or refresh
+	// completed_at.
 	runnerFinal := internal.JobStatus{Final: true, Succeeded: 1, Description: "runner final"}
-	plan, err = applyReport(runnerFinal)
+	plan, err := applyReport(runnerFinal)
 	if err != nil || !plan.authoritative || plan.notify {
 		t.Fatalf("late runner final: plan=%+v err=%v, want authoritative overwrite without notify", plan, err)
 	}
-	if stored != mustMarshalStatus(t, runnerFinal) {
-		t.Fatalf("stored = %s, want runner final %s", stored, mustMarshalStatus(t, runnerFinal))
+	if db.status != mustMarshalStatus(t, runnerFinal) {
+		t.Fatalf("stored = %s, want runner final %s", db.status, mustMarshalStatus(t, runnerFinal))
+	}
+	if !db.completedAt.Equal(firstCompletedAt) {
+		t.Errorf("completed_at refreshed on duplicate final: %v -> %v", firstCompletedAt, db.completedAt)
 	}
 
 	// A later per-step report is rejected by the conditional guard.
@@ -583,8 +643,8 @@ func TestIncomingReportThroughProductionBranch(t *testing.T) {
 	if err == nil || plan.authoritative {
 		t.Fatalf("late per-step report: plan=%+v err=%v, want conditional CAS miss", plan, err)
 	}
-	if stored != mustMarshalStatus(t, runnerFinal) {
-		t.Fatalf("stored after rejected step = %s, want %s", stored, mustMarshalStatus(t, runnerFinal))
+	if db.status != mustMarshalStatus(t, runnerFinal) {
+		t.Fatalf("stored after rejected step = %s, want %s", db.status, mustMarshalStatus(t, runnerFinal))
 	}
 }
 
@@ -631,48 +691,96 @@ func TestValidateIncomingReport(t *testing.T) {
 
 func TestPersistIncomingReport(t *testing.T) {
 	validFinal := internal.JobStatus{Final: true, Failed: 1}
-	active := internal.JobStatus{Active: 1}
 	step := internal.JobStatus{Succeeded: 1}
 
-	t.Run("first final is authoritative and notifies", func(t *testing.T) {
-		authCalled, condCalled := false, false
-		plan, err := persistIncomingReport(validFinal, active, nil,
-			func(internal.JobStatus) error { authCalled = true; return nil },
+	t.Run("first final wins conditional write and notifies", func(t *testing.T) {
+		db := &fakeCompletionStore{}
+		condCalled := false
+		plan, err := persistIncomingReport(validFinal,
+			func(st internal.JobStatus) (bool, error) { return db.writeIfNoFinal(st) },
+			func(st internal.JobStatus) error { return db.writeAuthoritative(st) },
 			func(internal.JobStatus) error { condCalled = true; return nil })
-		if err != nil || !plan.authoritative || !plan.notify || !authCalled || condCalled {
-			t.Fatalf("plan=%+v err=%v auth=%v cond=%v, want authoritative+notify via authoritative write", plan, err, authCalled, condCalled)
+		if err != nil || !plan.authoritative || !plan.notify || condCalled {
+			t.Fatalf("plan=%+v err=%v cond=%v, want authoritative+notify via first conditional write", plan, err, condCalled)
+		}
+		db.markCompleted()
+		firstCompletedAt := db.completedAt
+
+		// A sequential duplicate final still overwrites, but does not notify or
+		// refresh completed_at (conditional completion mark preserves it).
+		duplicate := internal.JobStatus{Final: true, Succeeded: 1, Description: "retry"}
+		plan, err = persistIncomingReport(duplicate,
+			func(st internal.JobStatus) (bool, error) { return db.writeIfNoFinal(st) },
+			func(st internal.JobStatus) error { return db.writeAuthoritative(st) },
+			func(internal.JobStatus) error { t.Fatal("final must not use conditional step write"); return nil })
+		if err != nil || !plan.authoritative || plan.notify {
+			t.Fatalf("duplicate final: plan=%+v err=%v, want overwrite without notify", plan, err)
+		}
+		db.markCompleted()
+		if db.status != mustMarshalStatus(t, duplicate) || !db.completedAt.Equal(firstCompletedAt) {
+			t.Errorf("duplicate final status=%s completedAt=%v, want %s and original %v", db.status, db.completedAt, mustMarshalStatus(t, duplicate), firstCompletedAt)
 		}
 	})
 
-	t.Run("duplicate final overwrites but does not notify", func(t *testing.T) {
-		existing := internal.JobStatus{Final: true, Succeeded: 1}
-		authCalled := false
-		plan, err := persistIncomingReport(validFinal, existing, nil,
-			func(internal.JobStatus) error { authCalled = true; return nil },
-			func(internal.JobStatus) error { t.Fatal("final must not use conditional write"); return nil })
-		if err != nil || !plan.authoritative || plan.notify || !authCalled {
-			t.Fatalf("plan=%+v err=%v auth=%v, want authoritative overwrite without notify", plan, err, authCalled)
+	t.Run("two concurrent finals reading active notify once", func(t *testing.T) {
+		db := &fakeCompletionStore{}
+		// Both requests read active before either writes; the atomic conditional
+		// final write, not the snapshot, decides who notifies.
+		oldStatus := mustMarshalStatus(t, internal.JobStatus{Active: 1})
+		runFinal := func(st internal.JobStatus) (incomingReportPlan, error) {
+			var snapshot internal.JobStatus
+			if err := json.Unmarshal([]byte(oldStatus), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if snapshot.Final {
+				t.Fatal("fixture must start non-final")
+			}
+			return persistIncomingReport(st,
+				func(s internal.JobStatus) (bool, error) { return db.writeIfNoFinal(s) },
+				func(s internal.JobStatus) error { return db.writeAuthoritative(s) },
+				func(internal.JobStatus) error { t.Fatal("final must use conditional final write"); return nil })
+		}
+		p1, err := runFinal(internal.JobStatus{Final: true, Succeeded: 1, Description: "runner A"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := runFinal(internal.JobStatus{Final: true, Failed: 1, Description: "runner B"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(boolToInt(p1.notify)+boolToInt(p2.notify)) != 1 {
+			t.Fatalf("notifications = %v and %v, want exactly one", p1.notify, p2.notify)
 		}
 	})
 
-	t.Run("read error keeps first-final notification", func(t *testing.T) {
-		plan, err := persistIncomingReport(validFinal, internal.JobStatus{}, errors.New("db read failed"),
-			func(internal.JobStatus) error { return nil },
+	t.Run("conditional final write error suppresses notification", func(t *testing.T) {
+		dbErr := errors.New("database unavailable")
+		plan, err := persistIncomingReport(validFinal,
+			func(internal.JobStatus) (bool, error) { return false, dbErr },
+			func(internal.JobStatus) error { t.Fatal("must not fall through to unconditional write on DB error"); return nil },
 			func(internal.JobStatus) error { return nil })
-		if err != nil || !plan.authoritative || !plan.notify {
-			t.Fatalf("plan=%+v err=%v, want notify when previous status unknown", plan, err)
+		if err != dbErr || !plan.authoritative || plan.notify {
+			t.Fatalf("plan=%+v err=%v, want DB error propagated and no notification", plan, err)
 		}
 	})
 
 	t.Run("per-step report writes conditionally and never notifies", func(t *testing.T) {
 		authCalled, condCalled := false, false
-		plan, err := persistIncomingReport(step, internal.JobStatus{}, nil,
-			func(internal.JobStatus) error { authCalled = true; return nil },
+		plan, err := persistIncomingReport(step,
+			func(internal.JobStatus) (bool, error) { authCalled = true; return false, nil },
+			func(internal.JobStatus) error { return nil },
 			func(internal.JobStatus) error { condCalled = true; return nil })
 		if err != nil || plan.authoritative || plan.notify || authCalled || !condCalled {
 			t.Fatalf("plan=%+v err=%v auth=%v cond=%v, want conditional-only write", plan, err, authCalled, condCalled)
 		}
 	})
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func TestPersistedOutcome(t *testing.T) {
@@ -868,6 +976,43 @@ func TestHealStuckCompletedJob(t *testing.T) {
 		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
 		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Failed" {
 			t.Fatalf("pod updates = %v, want uid-1=Failed", podUpdates)
+		}
+	})
+
+	// Regression for the P1: with the K8s Job gone, a non-final per-step
+	// succeeded=1 plus a Running pod must converge to Unknown (clearing the
+	// step counter), never be promoted to a protected whole-job success.
+	t.Run("K8s gone with step success and running pod converges to Unknown", func(t *testing.T) {
+		job := internal.PipelineJob{
+			Name:   name,
+			Status: mustMarshalStatus(t, internal.JobStatus{Active: 0, Succeeded: 1, Failed: 0}),
+			Pods:   runningPod,
+		}
+		if !internal.NeedsHeal(job.Status, job.Pods) {
+			t.Fatal("step-success row with running pod must be selected by needsHeal")
+		}
+		var podUpdates []string
+		deps := healDeps{
+			updateTerminal:  func(string, *batchv1.Job, bool) (bool, error) { t.Fatal("must not derive terminal outcome"); return false, nil },
+			writeNormalized: func(string, internal.JobStatus) (bool, error) { t.Fatal("must not promote step success to final"); return false, nil },
+			getJob:          func(string) (*internal.PipelineJob, error) { t.Fatal("unexpected re-read"); return nil, nil },
+			markUnknown: func(dbJob *internal.PipelineJob) {
+				status, ok := outcomeUnknownStatus(dbJob.Status)
+				if !ok {
+					t.Fatal("step success must converge to outcome_unknown")
+				}
+				if status.Active != 0 || status.Succeeded != 0 || status.Failed != 0 || status.Final || !status.OutcomeUnknown {
+					t.Errorf("converged status = %+v, want all counters/flags cleared and outcome_unknown", status)
+				}
+				convergePodPhases(dbJob.Pods, "Unknown", func(uid, phase string) error {
+					podUpdates = append(podUpdates, uid+"="+phase)
+					return nil
+				})
+			},
+		}
+		healStuckCompletedJob(job, healJobLookup{gone: true}, deps)
+		if len(podUpdates) != 1 || podUpdates[0] != "uid-1=Unknown" {
+			t.Fatalf("pod updates = %v, want uid-1=Unknown", podUpdates)
 		}
 	})
 }
