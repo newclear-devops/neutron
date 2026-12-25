@@ -684,6 +684,7 @@
             var statusIcon = '⏳';
             var statusColor = '#999';
             if (st.skipped) { statusIcon = '⏭️'; statusColor = '#8b5cf6'; }
+            else if (st.outcome_unknown) { statusIcon = '❓'; statusColor = '#b06000'; }
             else if (st.succeeded > 0) { statusIcon = '✅'; statusColor = '#00cc66'; }
             else if (st.failed > 0) { statusIcon = '❌'; statusColor = '#ff3333'; }
             else if (st.active > 0) { statusIcon = '🔄'; statusColor = '#3399ff'; }
@@ -1217,6 +1218,8 @@
             var statusHtml = '';
             if (status.skipped) {
                 statusHtml = '<span style="color:#7c3aed">Skipped</span>';
+            } else if (status.outcome_unknown) {
+                statusHtml = '<span style="color:#b06000" title="Kubernetes Job 已不存在，任务结果未知">Unknown</span>';
             } else if (status.active > 0) {
                 statusHtml = '<span style="color:#2563eb">Running</span>';
             } else if (status.failed > 0) {
@@ -2264,7 +2267,7 @@
                     '<table class="pod-table"><thead><tr><th>Pod</th><th>Status</th>' + (appConfig.slowdogUrl ? '<th>日志</th>' : '') + '</tr></thead><tbody>' + podsHtml + '</tbody></table>'
                     : '<p style="color:#999;margin-top:12px">No pods found.</p>') +
                 (appConfig.logUrl ? '<p class="log-hint">Click pod name to view logs on external platform</p>' : '') +
-                (stuck ? '<p style="color:#b06000;margin-top:12px">The Kubernetes Job for this run has already been cleaned up, so no further status will arrive. Its outcome is unknown.</p>' : '') +
+                (stuck ? '<p style="color:#b06000;margin-top:12px">The Kubernetes Job for this run has already been cleaned up, so no further status will arrive. Its outcome is unknown.</p>' : (status.outcome_unknown ? '<p style="color:#b06000;margin-top:12px">The Kubernetes Job for this run is gone and no final outcome was recorded, so the result is unknown.</p>' : '')) +
                 (status.skipped ? '<p style="color:#7c3aed;margin-top:12px">This trigger was skipped because another run of the same job was still running.</p>' : '') +
                 // Laid out as two columns matching the pod table's, so Kill sits
                 // under the Status column and the benign actions stay under Pod.
