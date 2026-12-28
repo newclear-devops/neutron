@@ -122,6 +122,23 @@ func TestKillStatusHandlesEmptyAndInvalidStoredStatus(t *testing.T) {
 	}
 }
 
+// A kill result is a clean final failure: server-derived flags carried over
+// from the previous status must be cleared so it satisfies the canonical
+// final-status contract (and is protected by the conditional write predicates).
+func TestKillStatusClearsServerDerivedFlags(t *testing.T) {
+	stored := `{"active":1,"outcome_unknown":true,"skipped":true,"trigger_type":"PUSH"}`
+	got := killStatus(&internal.PipelineJob{Status: stored}, true)
+	if got.OutcomeUnknown || got.Skipped || !got.Final || got.Failed != 1 || got.Active != 0 {
+		t.Errorf("killStatus = %+v, want clean final failure without skipped/outcome_unknown", got)
+	}
+	if !internal.IsValidFinalStatus(got) {
+		t.Errorf("killStatus = %+v, does not satisfy IsValidFinalStatus", got)
+	}
+	if got.TriggerType != "PUSH" {
+		t.Errorf("descriptive fields lost: %+v", got)
+	}
+}
+
 func TestKillDescriptionDistinguishesMissingJob(t *testing.T) {
 	if killDescription(true) == "" || killDescription(false) == "" {
 		t.Fatal("the description is shown in the completion notification and must not be empty")

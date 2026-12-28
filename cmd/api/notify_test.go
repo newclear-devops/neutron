@@ -19,6 +19,12 @@ func TestIsFinalReport(t *testing.T) {
 		{"final success", internal.JobStatus{Final: true, Succeeded: 1}, true},
 		{"final failure", internal.JobStatus{Final: true, Failed: 1}, true},
 		{"final but not terminal", internal.JobStatus{Final: true, Active: 1}, false},
+		{"final success with active", internal.JobStatus{Final: true, Active: 1, Succeeded: 1}, false},
+		{"final success out of range", internal.JobStatus{Final: true, Succeeded: 2}, false},
+		{"final with negative success", internal.JobStatus{Final: true, Succeeded: -1}, false},
+		{"final with both outcomes", internal.JobStatus{Final: true, Succeeded: 1, Failed: 1}, false},
+		{"final with skipped", internal.JobStatus{Final: true, Succeeded: 1, Skipped: true}, false},
+		{"final with outcome unknown", internal.JobStatus{Final: true, Failed: 1, OutcomeUnknown: true}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

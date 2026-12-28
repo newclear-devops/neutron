@@ -95,5 +95,5 @@ func (s *Server) recordJobCreateFailure(name string, createErr error) {
 	}
 	status := internal.JobStatus{Failed: 1, Final: true, Description: fmt.Sprintf("Kubernetes Job creation failed: %v", createErr)}
 	_ = s.repo.UpdateJobStatus(name, status)
-	_ = s.repo.MarkJobCompleted(name)
+	_, _ = s.repo.MarkJobCompleted(name)
 }
